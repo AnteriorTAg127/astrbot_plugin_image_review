@@ -32,7 +32,7 @@ from .utils.card_utils import (
     "image_review",
     "AnteriorTAg127",
     "图片审核插件，提供图片内容审核、违规处理、管理群通知等功能",
-    "1.6.3",
+    "1.6.4",
 )
 class ImageReviewPlugin(Star):
     """图片审核插件主类"""
@@ -278,9 +278,6 @@ class ImageReviewPlugin(Star):
                 if card_images:
                     # 复用转发抽检配置（阈值/比例，不新增配置项）
                     sampled_cards = self._sample_images(card_images, group_id)
-                    # 降级（需人工审核）项存在时才懒查询管理员身份，避免无谓网络查询
-                    degrade_admin_loaded = False
-                    degrade_is_admin = False
                     for card_item in sampled_cards:
                         try:
                             processed = await self._process_card_image(
@@ -293,48 +290,9 @@ class ImageReviewPlugin(Star):
                             logger.debug(f"卡片图片质量处理异常: {e}")
                             continue
                         if processed is None:
-                            continue  # 下载失败等整体问题，跳过该卡片图
-                        final_url, card_md5, degrade_reason = processed
-                        if degrade_reason:
-                            # 降级：仅审核日志 + 管理群人工审核通知，绝不进入违规链
-                            if not degrade_admin_loaded:
-                                degrade_admin_loaded = True
-                                try:
-                                    degrade_is_admin = (
-                                        await self._admin_manager.is_user_admin(
-                                            event, group_id, user_id
-                                        )
-                                    )
-                                except Exception:
-                                    degrade_is_admin = False
-                            try:
-                                await self._db.record_audit(
-                                    group_id,
-                                    user_id,
-                                    user_name,
-                                    md5_hash=None,
-                                    risk_level=RiskLevel.Review,
-                                    risk_reason="卡片图片分辨率过低，已标记需人工审核",
-                                    source=self._config.get(
-                                        "image_censor_provider", "Aliyun"
-                                    ),
-                                    scene="card",
-                                    is_admin=degrade_is_admin,
-                                )
-                            except Exception as e:
-                                logger.error(f"记录卡片图片降级审核日志异常: {e}")
-                            try:
-                                await self._violation_handler.notify_manual_review(
-                                    event,
-                                    group_id,
-                                    user_id,
-                                    user_name,
-                                    card_item["url"],
-                                    "卡片图片分辨率过低，无法自动审核",
-                                )
-                            except Exception as e:
-                                logger.error(f"发送卡片图片人工审核通知异常: {e}")
+                            # 低清且无法获取合格原图：静默跳过，不写审核日志、不通知管理群
                             continue
+                        final_url, card_md5 = processed
                         # 合格：与普通图片一致进入审核流水线（md5 预计算跳过首次下载）
                         images_to_check.append((final_url, card_md5))
                         scene_map[final_url] = "card"
@@ -730,7 +688,7 @@ class ImageReviewPlugin(Star):
         group_id: str,
         base_expire_hours: int,
         max_expire_days: int,
-    ) -> tuple[str, str | None, str | None] | None:
+    ) -> tuple[str, str] | None:
         """
         卡片图片质量处理（v1.6.3，进入审核流水线前）
 
@@ -738,7 +696,7 @@ class ImageReviewPlugin(Star):
         2. 最短边 ≥ card_image_min_side → 直接使用原 URL（md5 一并计算返回）
         3. 尺寸不足且开启 enable_card_image_fetch_original → 从卡片跳转页抓取
            og:image 原图并验证分辨率，合格则用原图 URL（md5 重算）
-        4. 其余情况（抓取失败/开关关闭）→ 降级为需人工审核
+        4. 其余情况（抓取失败/开关关闭/原图仍不足）→ 静默跳过该卡片图
 
         Args:
             card_item: 卡片图片项，含 url 与 jump_url
@@ -747,9 +705,8 @@ class ImageReviewPlugin(Star):
             max_expire_days: 最大缓存天数（保留参数）
 
         Returns:
-            合格: (最终图片URL, md5, None)；md5 供 submit_image 的 precalculated_md5
-            降级: ("", None, 降级原因)，调用方只记录日志并通知人工审核
-            None: 下载失败等整体问题，跳过该卡片图
+            合格: (最终图片URL, md5)；md5 供 submit_image 的 precalculated_md5
+            None: 下载失败或分辨率不足且无法获取合格原图，跳过该卡片图
         """
         image_url = str(card_item.get("url", "") or "")
         if not image_url:
@@ -767,14 +724,15 @@ class ImageReviewPlugin(Star):
         size = ImageUtils.get_image_size(image_data)
         if size is None:
             # PIL 不可用或解析失败：跳过分辨率检查，视为合格
-            return (image_url, DatabaseManager.calculate_md5(image_data), None)
+            return (image_url, DatabaseManager.calculate_md5(image_data))
 
         if min(size) >= min_side:
-            return (image_url, DatabaseManager.calculate_md5(image_data), None)
+            return (image_url, DatabaseManager.calculate_md5(image_data))
 
         # 分辨率不足
         if not self._config.get("enable_card_image_fetch_original", True):
-            return ("", None, "resolution_too_low_fetch_disabled")
+            logger.debug(f"卡片图片分辨率不足且未开启抓原图，跳过: {image_url}")
+            return None
 
         # 尝试从卡片跳转页抓取 og:image 原图并验证
         og_image_url = await self._fetch_card_original_image(card_item)
@@ -790,17 +748,17 @@ class ImageReviewPlugin(Star):
             if og_data is not None:
                 og_size = ImageUtils.get_image_size(og_data)
                 if og_size is not None and min(og_size) >= min_side:
-                    return (og_image_url, DatabaseManager.calculate_md5(og_data), None)
+                    return (og_image_url, DatabaseManager.calculate_md5(og_data))
 
-        logger.debug(f"卡片图片分辨率不足且无法获取合格原图，降级: {image_url}")
-        return ("", None, "resolution_too_low")
+        logger.debug(f"卡片图片分辨率不足且无法获取合格原图，跳过: {image_url}")
+        return None
 
     async def _fetch_card_original_image(self, card_item: dict) -> str | None:
         """
         从卡片跳转页 HTML 抓取 og:image 原图 URL（v1.6.3）
 
         使用 aiohttp（5 秒超时），仅处理 http(s) 跳转链接；任何异常或缺失都
-        返回 None，由调用方降级处理，不影响消息主流程。
+        返回 None，由调用方跳过该卡片图，不影响消息主流程。
 
         Args:
             card_item: 卡片图片项（含 jump_url）
