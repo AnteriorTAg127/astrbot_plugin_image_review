@@ -192,6 +192,7 @@ class CensorFlow:
         base_expire_hours: int | None = None,
         max_expire_days: int | None = None,
         usage_sink=None,
+        umo: str | None = None,
     ) -> tuple[RiskLevel, str, str | None, bytes | None]:
         """
         提交图片进行审核
@@ -202,6 +203,8 @@ class CensorFlow:
             precalculated_md5: 预计算的图片MD5（可选，如果提供则跳过下载和MD5计算）
             base_expire_hours: 基础缓存过期时间（小时），覆盖全局默认值
             max_expire_days: 最大缓存周期（天），覆盖全局默认值
+            usage_sink: 可选用量收集回调（见 CensorBase.detect_image）
+            umo: unified_msg_origin，用于解析当前会话默认 LLM 提供商
 
         Returns:
             (风险等级, 风险原因, 图片MD5, 下载的图片数据)
@@ -385,7 +388,7 @@ class CensorFlow:
             image_input = image_url
             try:
                 risk_level, risk_words = await self._image_censor.detect_image(
-                    image_input, downloaded_image_data, usage_sink
+                    image_input, downloaded_image_data, usage_sink, umo=umo
                 )
             except CensorError as e:
                 # 非公网 URL（如本地路径）且审核器需要公网 URL（如 Aliyun 2.0 baselineCheck
@@ -421,7 +424,7 @@ class CensorFlow:
                         gif_risk_level,
                         gif_risk_reason,
                     ) = await self._gif_censor.detect_animated_image(
-                        downloaded_image_data, usage_sink
+                        downloaded_image_data, usage_sink, umo=umo
                     )
                     risk_level, risk_reason = gif_risk_level, gif_risk_reason
                     logger.debug(

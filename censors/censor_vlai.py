@@ -205,6 +205,7 @@ class VLAICensor(CensorBase):
         image: str,
         image_data: bytes | None = None,
         usage_sink: "Any | None" = None,
+        umo: str | None = None,
     ) -> tuple[RiskLevel, set[str]]:
         """
         检测图片内容
@@ -213,6 +214,7 @@ class VLAICensor(CensorBase):
             image: 图片URL或base64字符串
             image_data: 已下载的图片数据（可选，如果提供则跳过下载）
             usage_sink: 可选用量收集回调（见 CensorBase.detect_image）
+            umo: unified_msg_origin，用于解析当前会话默认 LLM 提供商
 
         Returns:
             (风险等级, 风险描述集合)
@@ -266,10 +268,8 @@ class VLAICensor(CensorBase):
             )
 
             # 先尝试使用主提供商
-            provider_id = self._provider_id if self._provider_id else None
-            logger.debug(
-                f"开始调用 LLM 进行图片审核，主提供商: {provider_id if provider_id else '默认'}"
-            )
+            provider_id = await self._resolve_provider_id(umo)
+            logger.debug(f"开始调用 LLM 进行图片审核，主提供商: {provider_id}")
 
             try:
                 llm_resp = await asyncio.wait_for(
@@ -342,6 +342,29 @@ class VLAICensor(CensorBase):
         except Exception as e:
             logger.error(f"VLAI 图片审核失败: {e}")
             raise CensorError(f"VLAI 图片审核失败: {e}")
+
+    async def _resolve_provider_id(self, umo: str | None) -> str:
+        """
+        解析主提供商 ID：优先使用配置值，留空时取当前会话默认提供商。
+
+        Args:
+            umo: unified_msg_origin，会话来源 ID
+
+        Returns:
+            非空字符串形式的 LLM 提供商 ID
+
+        Raises:
+            CensorError: 无法解析出有效提供商 ID
+        """
+        if self._provider_id:
+            return self._provider_id
+        try:
+            provider_id = await self._context.get_current_chat_provider_id(umo)
+        except Exception as e:
+            raise CensorError(f"无法获取当前会话默认 LLM 提供商: {e}") from e
+        if not isinstance(provider_id, str) or not provider_id:
+            raise CensorError("无法获取当前会话默认 LLM 提供商 ID")
+        return provider_id
 
     def _parse_censor_result(self, content: str) -> tuple[RiskLevel, str]:
         """

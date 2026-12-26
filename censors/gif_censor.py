@@ -228,7 +228,7 @@ class GIFCensor:
         return base64_data, mime_type
 
     async def detect_animated_image(
-        self, image_data: bytes, usage_sink=None
+        self, image_data: bytes, usage_sink=None, umo: str | None = None
     ) -> tuple[RiskLevel, str]:
         """
         检测动图内容（多帧采样检测）
@@ -236,6 +236,7 @@ class GIFCensor:
         Args:
             image_data: 图片字节数据
             usage_sink: 可选用量收集回调（见 CensorBase.detect_image）
+            umo: unified_msg_origin，用于解析当前会话默认 LLM 提供商
 
         Returns:
             (风险等级, 风险原因)
@@ -265,22 +266,24 @@ class GIFCensor:
 
             # 根据检测模式选择检测方式
             if self._detection_mode == "batch":
-                return await self._detect_batch(frames, usage_sink)
+                return await self._detect_batch(frames, usage_sink, umo=umo)
             else:
-                return await self._detect_separate(frames, usage_sink)
+                return await self._detect_separate(frames, usage_sink, umo=umo)
 
         except Exception as e:
             logger.error(f"动图检测异常: {e}")
             raise CensorError(f"动图检测异常: {e}")
 
     async def _detect_separate(
-        self, frames: list[tuple[str, str]], usage_sink=None
+        self, frames: list[tuple[str, str]], usage_sink=None, umo: str | None = None
     ) -> tuple[RiskLevel, str]:
         """
         逐帧分开检测模式 - 多次调用模型，更精确
 
         Args:
             frames: 帧数据列表
+            usage_sink: 可选用量收集回调（见 CensorBase.detect_image）
+            umo: unified_msg_origin，用于解析当前会话默认 LLM 提供商
 
         Returns:
             (风险等级, 风险原因)
@@ -294,8 +297,8 @@ class GIFCensor:
         logger.debug(f"使用逐帧分开检测模式，共 {len(frames)} 帧")
 
         all_violations = []
-        provider_id = self._provider_id if self._provider_id else None
-        logger.debug(f"动图检测使用提供商: {provider_id if provider_id else '默认'}")
+        provider_id = await self._resolve_provider_id(umo)
+        logger.debug(f"动图检测使用提供商: {provider_id}")
 
         for i, (base64_data, mime_type) in enumerate(frames):
             try:
@@ -411,13 +414,15 @@ class GIFCensor:
         return self._aggregate_results(all_violations, len(frames))
 
     async def _detect_batch(
-        self, frames: list[tuple[str, str]], usage_sink=None
+        self, frames: list[tuple[str, str]], usage_sink=None, umo: str | None = None
     ) -> tuple[RiskLevel, str]:
         """
         批量合并检测模式 - 单次调用模型，更省token
 
         Args:
             frames: 帧数据列表
+            usage_sink: 可选用量收集回调（见 CensorBase.detect_image）
+            umo: unified_msg_origin，用于解析当前会话默认 LLM 提供商
 
         Returns:
             (风险等级, 风险原因)
@@ -442,10 +447,8 @@ class GIFCensor:
                 content_parts.append(TextPart(text=f"[帧{i + 1}]"))
 
             user_msg = UserMessageSegment(content=content_parts)
-            provider_id = self._provider_id if self._provider_id else None
-            logger.debug(
-                f"动图检测使用提供商: {provider_id if provider_id else '默认'}"
-            )
+            provider_id = await self._resolve_provider_id(umo)
+            logger.debug(f"动图检测使用提供商: {provider_id}")
 
             logger.debug("开始批量检测所有帧")
 
@@ -480,11 +483,13 @@ class GIFCensor:
                         logger.error(f"批量检测备用提供商也调用失败: {backup_error}")
                         # 降级为逐帧检测
                         logger.warning("批量检测失败，降级为逐帧检测")
-                        return await self._detect_separate(frames, usage_sink)
+                        return await self._detect_separate(
+                            frames, usage_sink, umo=umo
+                        )
                 else:
                     # 没有配置备用提供商，降级为逐帧检测
                     logger.warning(f"批量检测失败，降级为逐帧检测: {primary_error}")
-                    return await self._detect_separate(frames, usage_sink)
+                    return await self._detect_separate(frames, usage_sink, umo=umo)
 
             # 上报批量检测 LLM 用量
             if usage_sink is not None:
@@ -511,12 +516,35 @@ class GIFCensor:
             logger.error("批量检测超时")
             # 超时后降级为逐帧检测
             logger.warning("批量检测超时，降级为逐帧检测")
-            return await self._detect_separate(frames)
+            return await self._detect_separate(frames, usage_sink, umo=umo)
         except Exception as e:
             logger.error(f"批量检测异常: {e}")
             # 异常后降级为逐帧检测
             logger.warning("批量检测异常，降级为逐帧检测")
-            return await self._detect_separate(frames)
+            return await self._detect_separate(frames, usage_sink, umo=umo)
+
+    async def _resolve_provider_id(self, umo: str | None) -> str:
+        """
+        解析主提供商 ID：优先使用配置值，留空时取当前会话默认提供商。
+
+        Args:
+            umo: unified_msg_origin，会话来源 ID
+
+        Returns:
+            非空字符串形式的 LLM 提供商 ID
+
+        Raises:
+            CensorError: 无法解析出有效提供商 ID
+        """
+        if self._provider_id:
+            return self._provider_id
+        try:
+            provider_id = await self._context.get_current_chat_provider_id(umo)
+        except Exception as e:
+            raise CensorError(f"无法获取当前会话默认 LLM 提供商: {e}") from e
+        if not isinstance(provider_id, str) or not provider_id:
+            raise CensorError("无法获取当前会话默认 LLM 提供商 ID")
+        return provider_id
 
     def _parse_batch_result(
         self, content: str, total_frames: int

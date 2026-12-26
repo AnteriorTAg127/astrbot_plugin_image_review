@@ -13,7 +13,7 @@ import aiohttp
 import astrbot.api.message_components as Comp
 from astrbot.api import logger
 from astrbot.api.event import AstrMessageEvent, filter
-from astrbot.api.star import Context, Star, register
+from astrbot.api.star import Context, Star
 from astrbot.core.utils.astrbot_path import get_astrbot_plugin_data_path
 
 from .censors import CensorError, CensorFlow, download_image
@@ -28,12 +28,6 @@ from .utils.card_utils import (
 )
 
 
-@register(
-    "image_review",
-    "AnteriorTAg127",
-    "图片审核插件，提供图片内容审核、违规处理、管理群通知等功能",
-    "1.6.4",
-)
 class ImageReviewPlugin(Star):
     """图片审核插件主类"""
 
@@ -348,6 +342,7 @@ class ImageReviewPlugin(Star):
                         base_expire_hours=base_expire_hours,
                         max_expire_days=max_expire_days,
                         usage_sink=usage_sink,
+                        umo=event.unified_msg_origin,
                     )
 
                     # 记录审核日志（无论结果如何，供 WebUI 统计与浏览，v1.5.0）

@@ -55,6 +55,7 @@ class CensorBase(ABC):
         image: str,
         image_data: bytes | None = None,
         usage_sink: "Any | None" = None,
+        umo: str | None = None,
     ) -> tuple[RiskLevel, set[str]]:
         """
         检测图片内容
@@ -65,6 +66,7 @@ class CensorBase(ABC):
             usage_sink: 可选用量收集回调，签名 ``usage_sink(provider_id, usage)``，
                 每次 LLM 调用成功后上报（provider_id 为实际应答的提供商，
                 usage 为框架 TokenUsage，可能为 None）。用于成本统计。
+            umo: unified_msg_origin，用于解析当前会话默认 LLM 提供商
 
         Returns:
             (风险等级, 风险描述集合)
