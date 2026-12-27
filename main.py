@@ -19,6 +19,7 @@ from astrbot.core.star.filter.custom_filter import CustomFilter
 from astrbot.core.utils.astrbot_path import get_astrbot_plugin_data_path
 
 from .censors import CensorError, CensorFlow, download_image
+from .censors.error_policy import is_censor_error_reason
 from .database import DatabaseManager, RiskLevel
 from .handlers import AdminManager, ConfigManager, ViolationHandler
 from .utils import ImageUtils, MessageUtils
@@ -382,7 +383,14 @@ class ImageReviewPlugin(Star):
                         logger.error(f"记录审核日志异常: {e}")
 
                     # 处理违规：先收集，循环结束后统一批量通报（v1.6.1）
-                    if risk_level in (RiskLevel.Review, RiskLevel.Block):
+                    # Censor/configuration errors are logged and blacklisted by
+                    # CensorFlow, but must not recall or mute users as if a real
+                    # violation had been detected.
+                    is_censor_error = is_censor_error_reason(risk_reason)
+                    if (
+                        risk_level in (RiskLevel.Review, RiskLevel.Block)
+                        and not is_censor_error
+                    ):
                         # 计算感知哈希（仅违规时，供 WebUI 展示十六进制；失败不阻断）
                         phash: str | None = None
                         dhash: str | None = None

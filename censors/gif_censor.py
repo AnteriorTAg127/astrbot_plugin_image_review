@@ -14,6 +14,7 @@ from typing import Any
 from PIL import Image
 
 from astrbot.api import logger
+from astrbot.core.exceptions import ProviderNotFoundError
 
 from ..database import RiskLevel
 from .censor_base import CensorBase, CensorError
@@ -526,7 +527,7 @@ class GIFCensor:
     async def _resolve_provider_id(self, umo: str | None) -> str:
         """
         Resolve the primary provider ID: use the configured GIF provider first,
-        otherwise fall back to the default multimodal provider.
+        otherwise fall back to the current session's default chat provider.
 
         Args:
             umo: unified_msg_origin, session source ID
@@ -540,16 +541,18 @@ class GIFCensor:
         if self._provider_id:
             return self._provider_id
         try:
-            providers = self._context.get_all_providers()
+            provider_id = await self._context.get_current_chat_provider_id(umo)
         except Exception as e:
-            raise CensorError(f"无法获取默认多模态 LLM 提供商: {e}") from e
-        for provider in providers or []:
-            meta = provider.meta()
-            if getattr(meta, "is_multimodal", False) and getattr(meta, "id", None):
-                return meta.id
-        raise CensorError(
-            "未找到可用的默认多模态 LLM 提供商，请在 gif_enhanced.provider_id 中指定"
-        )
+            if isinstance(e, ProviderNotFoundError):
+                raise CensorError(
+                    "未找到可用的默认聊天 LLM 提供商，请在 gif_enhanced.provider_id 中指定"
+                ) from e
+            raise CensorError(f"无法获取默认聊天 LLM 提供商: {e}") from e
+        if not provider_id:
+            raise CensorError(
+                "未找到可用的默认聊天 LLM 提供商，请在 gif_enhanced.provider_id 中指定"
+            )
+        return provider_id
 
     def _parse_batch_result(
         self, content: str, total_frames: int

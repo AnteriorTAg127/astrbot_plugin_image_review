@@ -39,3 +39,15 @@ def resolve_error_policy(config: dict) -> CensorErrorPolicy:
         return CensorErrorPolicy(str(raw))
     except ValueError:
         return CensorErrorPolicy.REVIEW
+
+
+def is_censor_error_reason(reason: str) -> bool:
+    """Whether a risk reason came from a censor/configuration error, not a real hit.
+
+    Args:
+        reason: Risk reason attached to a Review/Block result.
+
+    Returns:
+        True when the reason carries the fail-closed error-policy marker.
+    """
+    return "(censor error policy:" in reason

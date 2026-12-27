@@ -15,6 +15,7 @@ from astrbot.api import logger
 from astrbot.api.event import AstrMessageEvent
 from astrbot.api.message_components import Image, Node, Plain
 
+from ..censors.error_policy import is_censor_error_reason
 from ..database import DatabaseManager, RiskLevel
 from ..utils.image_utils import ImageUtils
 from ..utils.message_utils import MessageUtils
@@ -202,9 +203,17 @@ class ViolationHandler:
                     "recalled": False,
                 }
 
+            # Censor/configuration errors are logged and blacklisted for review,
+            # but must never recall messages or mute users as a real hit would.
+            is_censor_error = is_censor_error_reason(risk_reason)
+
             # 1. 自动撤回违规图片（批量处理同一条消息时仅首次执行）
             recalled = False
-            if recall_message and group_config.get("auto_recall", True):
+            if (
+                recall_message
+                and not is_censor_error
+                and group_config.get("auto_recall", True)
+            ):
                 await self._recall_message(event, message_id)
                 recalled = True
 
@@ -218,8 +227,8 @@ class ViolationHandler:
             mute_duration = minutes * 60
             mute_duration = min(mute_duration, max_mute)
 
-            # 3. 执行禁言（如果开启自动禁言）
-            if group_config.get("auto_mute", True):
+            # 3. 执行禁言（如果开启自动禁言，且非审核服务/配置异常）
+            if group_config.get("auto_mute", True) and not is_censor_error:
                 await self._mute_user(event, group_id, user_id, mute_duration)
             else:
                 mute_duration = 0
