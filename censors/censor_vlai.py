@@ -16,6 +16,7 @@ from astrbot.core.agent.message import ImageURLPart, TextPart, UserMessageSegmen
 
 from ..database import RiskLevel
 from .censor_base import CensorBase, CensorError
+from .error_policy import resolve_error_policy
 
 
 class VLAICensor(CensorBase):
@@ -89,6 +90,7 @@ class VLAICensor(CensorBase):
         self._backup_provider_id = config.get("backup_provider_id", "")
         self._max_image_size = config.get("max_image_size", 640)
         self._censor_prompt = config.get("censor_prompt", self.DEFAULT_CENSOR_PROMPT)
+        self._error_policy = resolve_error_policy(config)
 
     async def initialize(self):
         """初始化审核器"""
@@ -329,12 +331,22 @@ class VLAICensor(CensorBase):
             risk_level, risk_reason = self._parse_censor_result(content)
             logger.debug(f"解析结果: 风险等级={risk_level.name}, 原因={risk_reason}")
 
+            if risk_level == RiskLevel.Pass:
+                return RiskLevel.Pass, set()
             if risk_level == RiskLevel.Block:
                 return RiskLevel.Block, {risk_reason}
-            else:
-                return RiskLevel.Pass, set()
 
-        except asyncio.TimeoutError:
+            # Review and parse failures must never be silently downgraded to Pass.
+            policy_level = self._error_policy.to_risk_level()
+            logger.warning(
+                f"VLAI censor returned {risk_level.name} ({risk_reason}); "
+                f"applying fail-closed policy: {policy_level.name}"
+            )
+            return policy_level, {
+                f"{risk_reason} (censor error policy: {self._error_policy.value})"
+            }
+
+        except TimeoutError:
             logger.error("VLAI 图片审核超时")
             raise CensorError("VLAI 图片审核超时，请稍后重试")
         except CensorError:
@@ -345,26 +357,31 @@ class VLAICensor(CensorBase):
 
     async def _resolve_provider_id(self, umo: str | None) -> str:
         """
-        解析主提供商 ID：优先使用配置值，留空时取当前会话默认提供商。
+        Resolve the primary provider ID: use the configured VLAI provider first,
+        otherwise fall back to the default multimodal provider.
 
         Args:
-            umo: unified_msg_origin，会话来源 ID
+            umo: unified_msg_origin, session source ID
 
         Returns:
-            非空字符串形式的 LLM 提供商 ID
+            Non-empty LLM provider ID
 
         Raises:
-            CensorError: 无法解析出有效提供商 ID
+            CensorError: No valid provider ID could be resolved
         """
         if self._provider_id:
             return self._provider_id
         try:
-            provider_id = await self._context.get_current_chat_provider_id(umo)
+            providers = self._context.get_all_providers()
         except Exception as e:
-            raise CensorError(f"无法获取当前会话默认 LLM 提供商: {e}") from e
-        if not isinstance(provider_id, str) or not provider_id:
-            raise CensorError("无法获取当前会话默认 LLM 提供商 ID")
-        return provider_id
+            raise CensorError(f"无法获取默认多模态 LLM 提供商: {e}") from e
+        for provider in providers or []:
+            meta = provider.meta()
+            if getattr(meta, "is_multimodal", False) and getattr(meta, "id", None):
+                return meta.id
+        raise CensorError(
+            "未找到可用的默认多模态 LLM 提供商，请在 vlai.provider_id 中指定"
+        )
 
     def _parse_censor_result(self, content: str) -> tuple[RiskLevel, str]:
         """

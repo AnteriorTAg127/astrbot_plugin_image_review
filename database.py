@@ -5,7 +5,7 @@
 
 import hashlib
 import os
-from datetime import date, datetime, timedelta, timezone
+from datetime import UTC, date, datetime, timedelta
 from enum import Enum
 
 import aiosqlite
@@ -18,7 +18,7 @@ _LOCAL_DAY = "+8 hours"  # 存量数据产生于 UTC+8 环境；展示与本地�
 
 def _utc_now() -> datetime:
     """当前 UTC 时间（naive，便于 SQLite 字符串存储与比较）。"""
-    return datetime.now(timezone.utc).replace(tzinfo=None)
+    return datetime.now(UTC).replace(tzinfo=None)
 
 
 def _utc_iso() -> str:

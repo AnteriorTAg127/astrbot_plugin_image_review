@@ -14,6 +14,8 @@ import astrbot.api.message_components as Comp
 from astrbot.api import logger
 from astrbot.api.event import AstrMessageEvent, filter
 from astrbot.api.star import Context, Star
+from astrbot.core.platform.message_type import MessageType
+from astrbot.core.star.filter.custom_filter import CustomFilter
 from astrbot.core.utils.astrbot_path import get_astrbot_plugin_data_path
 
 from .censors import CensorError, CensorFlow, download_image
@@ -26,6 +28,13 @@ from .utils.card_utils import (
     extract_og_image,
     is_music_video_card,
 )
+
+
+class GroupMessageFilter(CustomFilter):
+    """Only wake the image censor listener for group messages."""
+
+    def filter(self, event: AstrMessageEvent, cfg) -> bool:
+        return event.get_message_type() == MessageType.GROUP_MESSAGE
 
 
 class ImageReviewPlugin(Star):
@@ -150,6 +159,7 @@ class ImageReviewPlugin(Star):
         logger.info("图片审核插件已卸载")
 
     @filter.event_message_type(filter.EventMessageType.ALL)
+    @filter.custom_filter(GroupMessageFilter, False)
     async def on_message(self, event: AstrMessageEvent):
         """
         监听所有消息事件
@@ -348,6 +358,14 @@ class ImageReviewPlugin(Star):
                     # 记录审核日志（无论结果如何，供 WebUI 统计与浏览，v1.5.0）
                     # 一并记录管理员身份，使审核日志与违规记录的管理员标注口径一致
                     audit_id = None
+                    # Resolve the provider that actually answered for audit source;
+                    # fall back to the configured provider when no LLM usage was recorded.
+                    audit_source = (
+                        usages[-1][0]
+                        or self._config.get("image_censor_provider", "Aliyun")
+                        if usages
+                        else self._config.get("image_censor_provider", "Aliyun")
+                    )
                     try:
                         audit_id = await self._db.record_audit(
                             group_id,
@@ -356,7 +374,7 @@ class ImageReviewPlugin(Star):
                             md5_hash,
                             risk_level,
                             risk_reason,
-                            source=self._config.get("image_censor_provider", "Aliyun"),
+                            source=audit_source,
                             scene=scene_map.get(image_url, "image"),
                             is_admin=audit_is_admin,
                         )
@@ -388,6 +406,21 @@ class ImageReviewPlugin(Star):
                         )
                 except CensorError as e:
                     logger.error(f"图片审核异常: {e}")
+                    policy_level = self._censor_flow.error_policy.to_risk_level()
+                    logger.warning(
+                        f"Image censor failed, applying fail-closed policy: {policy_level.name}"
+                    )
+                    pending_violations.append(
+                        {
+                            "md5_hash": image_md5 or "unknown",
+                            "image_url": image_url,
+                            "risk_level": policy_level,
+                            "risk_reason": f"图片审核服务异常: {e} (censor error policy: {self._censor_flow.error_policy.value})",
+                            "image_data": None,
+                            "phash": None,
+                            "dhash": None,
+                        }
+                    )
                 except Exception as e:
                     logger.error(f"处理图片异常: {e}")
 

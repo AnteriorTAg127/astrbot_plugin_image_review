@@ -17,6 +17,7 @@ from astrbot.api import logger
 
 from ..database import RiskLevel
 from .censor_base import CensorBase, CensorError
+from .error_policy import resolve_error_policy
 
 
 class GIFCensor:
@@ -41,6 +42,7 @@ class GIFCensor:
         self._max_image_size = config.get("max_image_size", 640)
         self._frame_sample_count = config.get("frame_sample_count", 3)
         self._detection_mode = config.get("detection_mode", "separate")
+        self._error_policy = resolve_error_policy(config)
         logger.debug(
             f"GIFCensor 初始化: provider_id={self._provider_id}, "
             f"backup_provider_id={self._backup_provider_id}, "
@@ -392,7 +394,7 @@ class GIFCensor:
                         {"frame": i + 1, "level": risk_level, "reason": risk_reason}
                     )
 
-            except asyncio.TimeoutError:
+            except TimeoutError:
                 logger.error(f"第 {i + 1} 帧检测超时")
                 # 超时标记为复审级别
                 all_violations.append(
@@ -483,9 +485,7 @@ class GIFCensor:
                         logger.error(f"批量检测备用提供商也调用失败: {backup_error}")
                         # 降级为逐帧检测
                         logger.warning("批量检测失败，降级为逐帧检测")
-                        return await self._detect_separate(
-                            frames, usage_sink, umo=umo
-                        )
+                        return await self._detect_separate(frames, usage_sink, umo=umo)
                 else:
                     # 没有配置备用提供商，降级为逐帧检测
                     logger.warning(f"批量检测失败，降级为逐帧检测: {primary_error}")
@@ -512,7 +512,7 @@ class GIFCensor:
 
             return self._parse_batch_result(content, len(frames))
 
-        except asyncio.TimeoutError:
+        except TimeoutError:
             logger.error("批量检测超时")
             # 超时后降级为逐帧检测
             logger.warning("批量检测超时，降级为逐帧检测")
@@ -525,26 +525,31 @@ class GIFCensor:
 
     async def _resolve_provider_id(self, umo: str | None) -> str:
         """
-        解析主提供商 ID：优先使用配置值，留空时取当前会话默认提供商。
+        Resolve the primary provider ID: use the configured GIF provider first,
+        otherwise fall back to the default multimodal provider.
 
         Args:
-            umo: unified_msg_origin，会话来源 ID
+            umo: unified_msg_origin, session source ID
 
         Returns:
-            非空字符串形式的 LLM 提供商 ID
+            Non-empty LLM provider ID
 
         Raises:
-            CensorError: 无法解析出有效提供商 ID
+            CensorError: No valid provider ID could be resolved
         """
         if self._provider_id:
             return self._provider_id
         try:
-            provider_id = await self._context.get_current_chat_provider_id(umo)
+            providers = self._context.get_all_providers()
         except Exception as e:
-            raise CensorError(f"无法获取当前会话默认 LLM 提供商: {e}") from e
-        if not isinstance(provider_id, str) or not provider_id:
-            raise CensorError("无法获取当前会话默认 LLM 提供商 ID")
-        return provider_id
+            raise CensorError(f"无法获取默认多模态 LLM 提供商: {e}") from e
+        for provider in providers or []:
+            meta = provider.meta()
+            if getattr(meta, "is_multimodal", False) and getattr(meta, "id", None):
+                return meta.id
+        raise CensorError(
+            "未找到可用的默认多模态 LLM 提供商，请在 gif_enhanced.provider_id 中指定"
+        )
 
     def _parse_batch_result(
         self, content: str, total_frames: int
@@ -679,9 +684,15 @@ class GIFCensor:
                     logger.info("批量检测：通过关键词判断所有帧正常")
                     return RiskLevel.Pass, "动图检测通过"
             else:
-                # 无法解析，返回通过（保守策略）
-                logger.warning(f"无法解析批量检测结果，返回通过: {content}")
-                return RiskLevel.Pass, "批量检测结果解析失败"
+                # Unparseable batch output is a detection failure, not a Pass.
+                policy_level = self._error_policy.to_risk_level()
+                logger.warning(
+                    f"无法解析批量检测结果，应用失败关闭策略 {policy_level.name}: {content}"
+                )
+                return (
+                    policy_level,
+                    f"批量检测结果解析失败 (censor error policy: {self._error_policy.value})",
+                )
 
         return self._aggregate_results(all_violations, total_frames)
 

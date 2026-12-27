@@ -27,8 +27,15 @@
     "skip_qq_builtin_emoji": {
         "type": "bool",
         "description": "是否跳过QQ自带表情包",
-        "hint": "开启后将不对QQ官方表情包(如gxh.vip.qq.com域名下的表情)进行检测",
+        "hint": "开启后将不对QQ官方表情包(如gxh.vip.qq.com域名下的表情)进行检测，普通群图片(gchat.qpic.cn/gchatpic_new/)不受影响",
         "default": true
+    },
+    "censor_error_policy": {
+        "type": "string",
+        "description": "审核解析/服务异常时的失败关闭策略",
+        "hint": "VLAI/GIF 解析失败或动图增强检测异常时，不视为明确通过且不加入自动白名单；review=加入黑名单待人工复审，block=直接拦截",
+        "default": "review",
+        "options": ["review", "block"]
     },
     "enable_forward_image_censor": {
         "type": "bool",
@@ -138,7 +145,7 @@
             "provider_id": {
                 "type": "string",
                 "description": "LLM 提供商 ID",
-                "hint": "选择用于图片审核的 LLM 提供商，留空则使用默认提供商",
+                "hint": "选择用于图片审核的 LLM 提供商，留空则使用默认多模态提供商",
                 "default": "",
                 "_special": "select_provider"
             },
@@ -173,7 +180,7 @@
             "provider_id": {
                 "type": "string",
                 "description": "动图检测专用 LLM 提供商 ID",
-                "hint": "选择专门用于动图多帧检测的 LLM 提供商，建议单独配置一个VL模型以防止并发问题",
+                "hint": "选择专门用于动图多帧检测的 LLM 提供商，建议单独配置一个VL模型以防止并发问题；留空则使用默认多模态提供商",
                 "default": "",
                 "_special": "select_provider"
             },

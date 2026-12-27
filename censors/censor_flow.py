@@ -14,6 +14,7 @@ from ..utils import ImageUtils
 from .censor_aliyun import AliyunCensor
 from .censor_base import CensorBase, CensorError
 from .censor_vlai import VLAICensor
+from .error_policy import resolve_error_policy
 from .gif_censor import GIFCensor
 
 
@@ -114,6 +115,7 @@ class CensorFlow:
         # 缓存配置 - 使用全局默认值，实际值从群配置中获取
         self._base_expire_hours = 2
         self._max_expire_days = 14
+        self._error_policy = resolve_error_policy(config)
 
     async def __aenter__(self):
         """异步上下文管理器入口"""
@@ -319,7 +321,7 @@ class CensorFlow:
                         "similarity_hash_algorithm", "phash"
                     )
                     hamming_threshold = self._config.get(
-                        "similarity_hamming_threshold", 29
+                        "similarity_hamming_threshold", 80
                     )
 
                     # 选择要使用的哈希值
@@ -432,7 +434,12 @@ class CensorFlow:
                     )
                 except Exception as e:
                     logger.error(f"动图增强检测异常: {e}")
-                    # GIF检测失败，保留静图检测结果
+                    policy_level = self._error_policy.to_risk_level()
+                    logger.warning(
+                        f"GIF censor failed, applying fail-closed policy: {policy_level.name}"
+                    )
+                    risk_level = policy_level
+                    risk_reason = f"动图增强检测异常: {e} (censor error policy: {self._error_policy.value})"
 
             # 7. 根据审核结果更新自动黑白名单（如果未关闭）
             if risk_level == RiskLevel.Pass:
@@ -500,6 +507,11 @@ class CensorFlow:
         except Exception as e:
             logger.debug(f"图片审核流程异常: {e}")
             raise CensorError(f"图片审核流程异常: {e}")
+
+    @property
+    def error_policy(self):
+        """Return the configured fail-closed policy for censor errors."""
+        return self._error_policy
 
     def is_image_censor_enabled(self) -> bool:
         """检查是否启用了图片审核"""

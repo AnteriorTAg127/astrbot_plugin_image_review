@@ -153,7 +153,8 @@ VLAI 使用 AstrBot 已配置的 LLM 提供商进行图片审核：
 | `image_censor_provider`           | string | 图片审核提供商 (`Aliyun` 或 `VLAI`) | `Aliyun` |
 | `enable_image_censor`             | bool   | 是否启用图片审核                    | `true`   |
 | `enable_gif_enhanced_detection`   | bool   | 是否启用动图增强检测（仅 VLAI 提供商生效）    | `false`  |
-| `skip_qq_builtin_emoji`           | bool   | 是否跳过QQ自带表情包                 | `true`   |
+| `skip_qq_builtin_emoji`           | bool   | 是否跳过QQ自带表情包仅匹配官方表情域名（普通群图 `gchat.qpic.cn/gchatpic_new/` 不受影响） | `true`   |
+| `censor_error_policy`             | string | 审核解析/服务异常时的失败关闭策略 (`review` 加入黑名单待复审 / `block` 直接拦截) | `review` |
 | `enable_forward_image_censor`     | bool   | 是否启用转发消息图片检测                | `false`  |
 | `forward_image_sample_threshold`  | int    | 转发消息图片抽检阈值，0表示全部检查          | `0`      |
 | `forward_image_sample_rate`       | number | 转发消息图片抽检率，0.0-1.0           | `0.5`    |
@@ -184,18 +185,18 @@ VLAI 使用 AstrBot 已配置的 LLM 提供商进行图片审核：
 
 | 参数                        | 类型     | 说明                       | 默认值    |
 | ------------------------- | ------ | ------------------------ | ------ |
-| `vlai.provider_id`        | string | LLM 提供商 ID（留空使用默认）       | `""`   |
+| `vlai.provider_id`        | string | LLM 提供商 ID（留空使用默认多模态提供商） | `""`   |
 | `vlai.backup_provider_id` | string | 备用 LLM 提供商 ID（主提供商失败时使用） | `""`   |
 | `vlai.max_image_size`     | int    | 图片缩放最大边长(像素)，0表示不缩放      | `640`  |
 | `vlai.censor_prompt`      | text   | 图片审核提示词                  | 见默认提示词 |
 
-> **备用提供商说明**: 当主 LLM 提供商调用失败（如超时、错误等）时，会自动切换到备用提供商进行审核。如果未配置备用提供商，则直接返回错误。
+> **备用提供商说明**: 当主 LLM 提供商调用失败（如超时、错误等）时，会自动切换到备用提供商进行审核。如果未配置备用提供商，则直接返回错误，并按 `censor_error_policy` 失败关闭处理，不会静默 Pass 或加入自动白名单。
 
 #### 动图增强检测配置
 
 | 参数                                 | 类型     | 说明                            | 默认值        |
 | ---------------------------------- | ------ | ----------------------------- | ---------- |
-| `gif_enhanced.provider_id`         | string | 动图检测专用 LLM 提供商 ID             | `""`       |
+| `gif_enhanced.provider_id`         | string | 动图检测专用 LLM 提供商 ID（留空使用默认多模态提供商） | `""`       |
 | `gif_enhanced.backup_provider_id`  | string | 动图检测备用 LLM 提供商 ID             | `""`       |
 | `gif_enhanced.max_image_size`      | int    | 动图帧缩放最大边长(像素)                 | `640`      |
 | `gif_enhanced.frame_sample_count`  | int    | 采样帧数，建议3-5帧                   | `3`        |
