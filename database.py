@@ -5,7 +5,7 @@
 
 import hashlib
 import os
-from datetime import date, datetime, timedelta, timezone
+from datetime import UTC, date, datetime, timedelta
 from enum import Enum
 
 import aiosqlite
@@ -18,7 +18,7 @@ _LOCAL_DAY = "+8 hours"  # 存量数据产生于 UTC+8 环境；展示与本地�
 
 def _utc_now() -> datetime:
     """当前 UTC 时间（naive，便于 SQLite 字符串存储与比较）。"""
-    return datetime.now(timezone.utc).replace(tzinfo=None)
+    return datetime.now(UTC).replace(tzinfo=None)
 
 
 def _utc_iso() -> str:
@@ -955,6 +955,7 @@ class DatabaseManager:
         dhash: str | None = None,
         is_admin: bool = False,
         update_stats: bool = True,
+        record_violation_row: bool = True,
     ):
         """
         记录违规信息
@@ -976,6 +977,8 @@ class DatabaseManager:
                       违规记录留痕，WebUI 以徽章标注）
             update_stats: 是否同步累加用户违规统计与档案计数。管理员留痕时传 False，
                           使「记录留痕」之外的最终行为与历史完全一致（不计次、不禁言）。
+            record_violation_row: 是否插入 violation_records。审核服务/配置异常传 False，
+                           使异常仅留在 audit_log，不污染违规记录与 WebUI 违规列表。
         """
         import logging
 
@@ -984,6 +987,9 @@ class DatabaseManager:
             f"记录违规信息，用户: {user_id}, 群: {group_id}, 风险等级: {risk_level.name}"
         )
         await self._init_db()
+
+        if not record_violation_row:
+            return
 
         async with aiosqlite.connect(self._db_path) as conn:
             cursor = await conn.cursor()

@@ -14,6 +14,7 @@ from ..utils import ImageUtils
 from .censor_aliyun import AliyunCensor
 from .censor_base import CensorBase, CensorError
 from .censor_vlai import VLAICensor
+from .error_policy import CENSOR_ERROR, resolve_error_policy
 from .gif_censor import GIFCensor
 
 
@@ -114,6 +115,7 @@ class CensorFlow:
         # 缓存配置 - 使用全局默认值，实际值从群配置中获取
         self._base_expire_hours = 2
         self._max_expire_days = 14
+        self._error_policy = resolve_error_policy(config)
 
     async def __aenter__(self):
         """异步上下文管理器入口"""
@@ -192,7 +194,8 @@ class CensorFlow:
         base_expire_hours: int | None = None,
         max_expire_days: int | None = None,
         usage_sink=None,
-    ) -> tuple[RiskLevel, str, str | None, bytes | None]:
+        umo: str | None = None,
+    ) -> tuple[RiskLevel, str, str | None, bytes | None, bool]:
         """
         提交图片进行审核
 
@@ -202,9 +205,11 @@ class CensorFlow:
             precalculated_md5: 预计算的图片MD5（可选，如果提供则跳过下载和MD5计算）
             base_expire_hours: 基础缓存过期时间（小时），覆盖全局默认值
             max_expire_days: 最大缓存周期（天），覆盖全局默认值
+            usage_sink: 可选用量收集回调（见 CensorBase.detect_image）
+            umo: unified_msg_origin，用于解析当前会话默认 LLM 提供商
 
         Returns:
-            (风险等级, 风险原因, 图片MD5, 下载的图片数据)
+            (风险等级, 风险原因, 图片MD5, 下载的图片数据, 是否审核服务/配置异常)
         """
         import logging
 
@@ -226,6 +231,7 @@ class CensorFlow:
         # 用于保存图片哈希值（相似图片匹配使用）
         phash: str | None = None
         dhash: str | None = None
+        is_censor_error = False
 
         try:
             logger.debug(f"开始审核图片，URL: {image_url}, 群: {group_id}")
@@ -245,7 +251,13 @@ class CensorFlow:
             logger.debug("检查人工白名单")
             if await self._db.check_manual_whitelist(md5_hash, group_id):
                 logger.debug(f"图片在人工白名单中，MD5: {md5_hash}")
-                return RiskLevel.Pass, "人工白名单图片", md5_hash, downloaded_image_data
+                return (
+                    RiskLevel.Pass,
+                    "人工白名单图片",
+                    md5_hash,
+                    downloaded_image_data,
+                    False,
+                )
 
             # 2. 检查人工黑名单（最高优先级，群级条目优先于全局条目）
             logger.debug("检查人工黑名单")
@@ -262,6 +274,7 @@ class CensorFlow:
                     f"人工黑名单图片: {risk_reason}",
                     md5_hash,
                     downloaded_image_data,
+                    False,
                 )
 
             # 3. 检查自动白名单（如果未关闭）
@@ -270,7 +283,13 @@ class CensorFlow:
                 logger.debug("检查自动白名单")
                 if await self._db.check_whitelist(md5_hash, expire_hours, expire_days):
                     logger.debug(f"图片在自动白名单中，MD5: {md5_hash}")
-                    return RiskLevel.Pass, "白名单图片", md5_hash, downloaded_image_data
+                    return (
+                        RiskLevel.Pass,
+                        "白名单图片",
+                        md5_hash,
+                        downloaded_image_data,
+                        False,
+                    )
             else:
                 logger.debug("自动白名单已禁用，跳过检查")
 
@@ -291,6 +310,7 @@ class CensorFlow:
                         f"黑名单图片: {risk_reason}",
                         md5_hash,
                         downloaded_image_data,
+                        False,
                     )
             else:
                 logger.debug("自动黑名单已禁用，跳过检查")
@@ -316,7 +336,7 @@ class CensorFlow:
                         "similarity_hash_algorithm", "phash"
                     )
                     hamming_threshold = self._config.get(
-                        "similarity_hamming_threshold", 29
+                        "similarity_hamming_threshold", 80
                     )
 
                     # 选择要使用的哈希值
@@ -349,6 +369,7 @@ class CensorFlow:
                                     f"相似违规图片(汉明距离:{distance}): {match_risk_reason or ''}",
                                     md5_hash,
                                     downloaded_image_data,
+                                    False,
                                 )
                             else:
                                 # 相似图片在白名单中
@@ -362,12 +383,19 @@ class CensorFlow:
                                     f"相似白名单图片(汉明距离:{distance})",
                                     md5_hash,
                                     downloaded_image_data,
+                                    False,
                                 )
 
             # 6. 调用API审核
             if not self._image_censor:
                 logger.debug("未配置审核器，直接通过")
-                return RiskLevel.Pass, "未配置审核器", md5_hash, downloaded_image_data
+                return (
+                    RiskLevel.Pass,
+                    "未配置审核器",
+                    md5_hash,
+                    downloaded_image_data,
+                    False,
+                )
 
             # 确保有图片数据用于检测
             if downloaded_image_data is None:
@@ -384,9 +412,14 @@ class CensorFlow:
             logger.debug("使用普通静图检测")
             image_input = image_url
             try:
-                risk_level, risk_words = await self._image_censor.detect_image(
-                    image_input, downloaded_image_data, usage_sink
+                (
+                    risk_level,
+                    risk_words,
+                    detect_error,
+                ) = await self._image_censor.detect_image(
+                    image_input, downloaded_image_data, usage_sink, umo=umo
                 )
+                is_censor_error = detect_error is CENSOR_ERROR
             except CensorError as e:
                 # 非公网 URL（如本地路径）且审核器需要公网 URL（如 Aliyun 2.0 baselineCheck
                 # 不支持 base64）时，detect_image 会抛 CensorError。
@@ -400,6 +433,7 @@ class CensorFlow:
                         "非公网URL，跳过API审核",
                         md5_hash,
                         downloaded_image_data,
+                        False,
                     )
                 raise
             risk_reason = ", ".join(risk_words) if risk_words else ""
@@ -420,19 +454,33 @@ class CensorFlow:
                     (
                         gif_risk_level,
                         gif_risk_reason,
+                        gif_error,
                     ) = await self._gif_censor.detect_animated_image(
-                        downloaded_image_data, usage_sink
+                        downloaded_image_data, usage_sink, umo=umo
                     )
                     risk_level, risk_reason = gif_risk_level, gif_risk_reason
+                    is_censor_error = gif_error is CENSOR_ERROR
                     logger.debug(
                         f"动图检测完成，风险等级: {risk_level.name}, 原因: {risk_reason}"
                     )
                 except Exception as e:
                     logger.error(f"动图增强检测异常: {e}")
-                    # GIF检测失败，保留静图检测结果
+                    policy_level = self._error_policy.to_risk_level()
+                    logger.warning(
+                        f"GIF censor failed, applying fail-closed policy: {policy_level.name}"
+                    )
+                    risk_level = policy_level
+                    risk_reason = f"动图增强检测异常: {e}"
+                    is_censor_error = True
 
             # 7. 根据审核结果更新自动黑白名单（如果未关闭）
-            if risk_level == RiskLevel.Pass:
+            if is_censor_error:
+                # Censor/service errors are neither auto-whitelisted nor written
+                # to the auto-blacklist: a cached error entry would later be
+                # replayed as a real hit on the next upload of the same image.
+                # Audit rows still record the failure for WebUI inspection.
+                logger.debug(f"审核异常，跳过写入自动黑白名单: {md5_hash}")
+            elif risk_level == RiskLevel.Pass:
                 if not disable_auto_whitelist:
                     logger.debug(f"图片审核通过，添加到自动白名单: {md5_hash}")
                     await self._db.add_to_whitelist(
@@ -444,7 +492,10 @@ class CensorFlow:
                 else:
                     logger.debug("自动白名单已禁用，不添加到白名单")
 
-            elif risk_level in (RiskLevel.Review, RiskLevel.Block):
+            elif (
+                risk_level in (RiskLevel.Review, RiskLevel.Block)
+                and not is_censor_error
+            ):
                 if not disable_auto_blacklist:
                     logger.debug(
                         f"图片审核违规，添加到自动黑名单: {md5_hash}, 风险等级: {risk_level.name}"
@@ -461,7 +512,11 @@ class CensorFlow:
                     logger.debug("自动黑名单已禁用，不添加到黑名单")
 
             # 如果启用了相似图片匹配，保存哈希到数据库
-            if enable_similarity and downloaded_image_data is not None:
+            if (
+                enable_similarity
+                and downloaded_image_data is not None
+                and not is_censor_error
+            ):
                 try:
                     # 如果之前没有计算哈希，现在计算
                     if not phash and not dhash:
@@ -492,11 +547,22 @@ class CensorFlow:
             logger.debug(
                 f"图片审核流程完成，最终结果: 风险等级={risk_level.name}, 原因={risk_reason}, MD5={md5_hash}"
             )
-            return risk_level, risk_reason, md5_hash, downloaded_image_data
+            return (
+                risk_level,
+                risk_reason,
+                md5_hash,
+                downloaded_image_data,
+                is_censor_error,
+            )
 
         except Exception as e:
             logger.debug(f"图片审核流程异常: {e}")
             raise CensorError(f"图片审核流程异常: {e}")
+
+    @property
+    def error_policy(self):
+        """Return the configured fail-closed policy for censor errors."""
+        return self._error_policy
 
     def is_image_censor_enabled(self) -> bool:
         """检查是否启用了图片审核"""

@@ -7,6 +7,7 @@ import math
 import os
 import re
 from io import BytesIO
+from urllib.parse import urlparse
 
 import astrbot.api.message_components as Comp
 from astrbot.api import logger
@@ -77,34 +78,41 @@ class ImageUtils:
     @staticmethod
     def is_qq_builtin_emoji(image_url: str) -> bool:
         """
-        检查图片URL是否为QQ官方自带表情包
+        Check whether an image URL points to an official QQ built-in sticker.
 
-        QQ官方表情包通常包含以下特征域名：
-        - gxh.vip.qq.com
-        - p.qpic.cn (QQ表情CDN)
-        - imgcache.qq.com
+        Only exact sticker CDN host/path patterns are matched. Normal group
+        images on ``gchat.qpic.cn/gchatpic_new/...`` must NOT be treated as
+        built-in stickers, even though their host contains ``qpic.cn``.
 
         Args:
-            image_url: 图片URL
+            image_url: Image URL
 
         Returns:
-            是否为QQ官方表情包
+            Whether the URL is an official QQ built-in sticker
         """
         if not image_url:
             return False
 
-        # QQ官方表情包特征域名列表
-        qq_emoji_domains = [
-            "gxh.vip.qq.com",
-            "p.qpic.cn",
-            "imgcache.qq.com",
-            "qpic.cn",
-        ]
+        parsed = urlparse(image_url.strip().lower())
+        hostname = parsed.hostname or ""
+        path = parsed.path
 
-        image_url_lower = image_url.lower()
-        for domain in qq_emoji_domains:
-            if domain in image_url_lower:
-                return True
+        # Official QQ sticker CDN (gxh.vip.qq.com), plus the legacy sticker
+        # paths on qpic.cn / imgcache.qq.com. Subdomains like gchat.qpic.cn
+        # are deliberately excluded.
+        if hostname == "gxh.vip.qq.com":
+            return True
+        if hostname in {"p.qpic.cn", "qpic.cn"} and (
+            path.startswith("/qqface/")
+            or path.startswith("/emoji/")
+            or path.startswith("/qface/")
+            or "/qqface/" in path
+        ):
+            return True
+        if hostname == "imgcache.qq.com" and (
+            path.startswith("/face/") or path.startswith("/emoji/")
+        ):
+            return True
 
         return False
 

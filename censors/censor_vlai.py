@@ -13,9 +13,11 @@ from PIL import Image
 
 from astrbot.api import logger
 from astrbot.core.agent.message import ImageURLPart, TextPart, UserMessageSegment
+from astrbot.core.exceptions import ProviderNotFoundError
 
 from ..database import RiskLevel
 from .censor_base import CensorBase, CensorError
+from .error_policy import CENSOR_ERROR, resolve_error_policy
 
 
 class VLAICensor(CensorBase):
@@ -89,6 +91,7 @@ class VLAICensor(CensorBase):
         self._backup_provider_id = config.get("backup_provider_id", "")
         self._max_image_size = config.get("max_image_size", 640)
         self._censor_prompt = config.get("censor_prompt", self.DEFAULT_CENSOR_PROMPT)
+        self._error_policy = resolve_error_policy(config)
 
     async def initialize(self):
         """初始化审核器"""
@@ -205,7 +208,8 @@ class VLAICensor(CensorBase):
         image: str,
         image_data: bytes | None = None,
         usage_sink: "Any | None" = None,
-    ) -> tuple[RiskLevel, set[str]]:
+        umo: str | None = None,
+    ) -> tuple[RiskLevel, set[str], object | None]:
         """
         检测图片内容
 
@@ -213,9 +217,10 @@ class VLAICensor(CensorBase):
             image: 图片URL或base64字符串
             image_data: 已下载的图片数据（可选，如果提供则跳过下载）
             usage_sink: 可选用量收集回调（见 CensorBase.detect_image）
+            umo: unified_msg_origin，用于解析当前会话默认 LLM 提供商
 
         Returns:
-            (风险等级, 风险描述集合)
+            (风险等级, 风险描述集合, 结构化审核异常标记或 None)
         """
         logger.debug(
             f"开始 VLAI 图片审核，输入类型: {'URL' if image.startswith('http') else 'base64' if image.startswith('base64://') else '未知'}"
@@ -266,10 +271,8 @@ class VLAICensor(CensorBase):
             )
 
             # 先尝试使用主提供商
-            provider_id = self._provider_id if self._provider_id else None
-            logger.debug(
-                f"开始调用 LLM 进行图片审核，主提供商: {provider_id if provider_id else '默认'}"
-            )
+            provider_id = await self._resolve_provider_id(umo)
+            logger.debug(f"开始调用 LLM 进行图片审核，主提供商: {provider_id}")
 
             try:
                 llm_resp = await asyncio.wait_for(
@@ -325,16 +328,31 @@ class VLAICensor(CensorBase):
 
             logger.debug(f"VLAI 审核原始结果: {content}")
 
-            # 解析结构化输出
-            risk_level, risk_reason = self._parse_censor_result(content)
+            # 解析结构化输出；明确区分真实 LLM 复审与解析/服务异常
+            risk_level, risk_reason, parse_error = self._parse_censor_result(content)
             logger.debug(f"解析结果: 风险等级={risk_level.name}, 原因={risk_reason}")
 
+            if risk_level == RiskLevel.Pass:
+                return RiskLevel.Pass, set(), None
             if risk_level == RiskLevel.Block:
-                return RiskLevel.Block, {risk_reason}
-            else:
-                return RiskLevel.Pass, set()
+                return RiskLevel.Block, {risk_reason}, None
 
-        except asyncio.TimeoutError:
+            if parse_error:
+                # Unparseable output is a censor error, not a real hit.
+                policy_level = self._error_policy.to_risk_level()
+                logger.warning(
+                    f"VLAI censor parse failed ({risk_reason}); "
+                    f"applying fail-closed policy: {policy_level.name}"
+                )
+                return policy_level, {risk_reason}, CENSOR_ERROR
+
+            # Explicit LLM "review" verdict: a genuine uncertain image, not a
+            # service/parse failure. CENSOR_ERROR here is used as the structured
+            # "no punishment / no cache" marker so downstream handlers record it
+            # for human review without muting, counting violations, or blacklisting.
+            return RiskLevel.Review, {risk_reason}, CENSOR_ERROR
+
+        except TimeoutError:
             logger.error("VLAI 图片审核超时")
             raise CensorError("VLAI 图片审核超时，请稍后重试")
         except CensorError:
@@ -343,7 +361,37 @@ class VLAICensor(CensorBase):
             logger.error(f"VLAI 图片审核失败: {e}")
             raise CensorError(f"VLAI 图片审核失败: {e}")
 
-    def _parse_censor_result(self, content: str) -> tuple[RiskLevel, str]:
+    async def _resolve_provider_id(self, umo: str | None) -> str:
+        """
+        Resolve the primary provider ID: use the configured VLAI provider first,
+        otherwise fall back to the current session's default chat provider.
+
+        Args:
+            umo: unified_msg_origin, session source ID
+
+        Returns:
+            Non-empty LLM provider ID
+
+        Raises:
+            CensorError: No valid provider ID could be resolved
+        """
+        if self._provider_id:
+            return self._provider_id
+        try:
+            provider_id = await self._context.get_current_chat_provider_id(umo)
+        except Exception as e:
+            if isinstance(e, ProviderNotFoundError):
+                raise CensorError(
+                    "未找到可用的默认聊天 LLM 提供商，请在 vlai.provider_id 中指定"
+                ) from e
+            raise CensorError(f"无法获取默认聊天 LLM 提供商: {e}") from e
+        if not provider_id:
+            raise CensorError(
+                "未找到可用的默认聊天 LLM 提供商，请在 vlai.provider_id 中指定"
+            )
+        return provider_id
+
+    def _parse_censor_result(self, content: str) -> tuple[RiskLevel, str, bool]:
         """
         解析审核结果
 
@@ -351,7 +399,7 @@ class VLAICensor(CensorBase):
             content: LLM 返回的原始内容
 
         Returns:
-            (风险等级, 风险原因)
+            (风险等级, 风险原因, 是否为解析失败)
         """
         content = content.strip()
 
@@ -369,11 +417,11 @@ class VLAICensor(CensorBase):
 
                 # 判断结果
                 if "违规" in result_part:
-                    return RiskLevel.Block, reason_part
+                    return RiskLevel.Block, reason_part, False
                 elif "正常" in result_part:
-                    return RiskLevel.Pass, ""
+                    return RiskLevel.Pass, "", False
                 elif "review" in result_part or "复审" in result_part:
-                    return RiskLevel.Review, reason_part
+                    return RiskLevel.Review, reason_part, False
             except Exception as e:
                 logger.debug(f"解析结构化结果失败: {e}, 内容: {content}")
 
@@ -400,9 +448,9 @@ class VLAICensor(CensorBase):
 
         # 逻辑判断
         if has_nsfw and not has_safe:
-            return RiskLevel.Block, content
+            return RiskLevel.Block, content, False
         elif has_safe and not has_nsfw:
-            return RiskLevel.Pass, ""
+            return RiskLevel.Pass, "", False
         elif has_nsfw and has_safe:
             # 同时包含两者，根据上下文判断
             # 如果"正常"在"违规"之前出现，可能表示"看起来正常但..."
@@ -414,10 +462,10 @@ class VLAICensor(CensorBase):
             )
 
             if nsfw_pos < safe_pos:
-                return RiskLevel.Block, content
+                return RiskLevel.Block, content, False
             else:
-                return RiskLevel.Pass, ""
+                return RiskLevel.Pass, "", False
         else:
             # 无法判断，保守起见返回 Review
             logger.warning(f"无法解析审核结果，返回复审: {content}")
-            return RiskLevel.Review, f"无法解析的结果: {content[:100]}"
+            return RiskLevel.Review, f"无法解析的结果: {content[:100]}", True

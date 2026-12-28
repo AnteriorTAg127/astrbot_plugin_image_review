@@ -13,7 +13,9 @@ import aiohttp
 import astrbot.api.message_components as Comp
 from astrbot.api import logger
 from astrbot.api.event import AstrMessageEvent, filter
-from astrbot.api.star import Context, Star, register
+from astrbot.api.star import Context, Star
+from astrbot.core.platform.message_type import MessageType
+from astrbot.core.star.filter.custom_filter import CustomFilter
 from astrbot.core.utils.astrbot_path import get_astrbot_plugin_data_path
 
 from .censors import CensorError, CensorFlow, download_image
@@ -28,12 +30,13 @@ from .utils.card_utils import (
 )
 
 
-@register(
-    "image_review",
-    "AnteriorTAg127",
-    "图片审核插件，提供图片内容审核、违规处理、管理群通知等功能",
-    "1.6.4",
-)
+class GroupMessageFilter(CustomFilter):
+    """Only wake the image censor listener for group messages."""
+
+    def filter(self, event: AstrMessageEvent, cfg) -> bool:
+        return event.get_message_type() == MessageType.GROUP_MESSAGE
+
+
 class ImageReviewPlugin(Star):
     """图片审核插件主类"""
 
@@ -156,10 +159,13 @@ class ImageReviewPlugin(Star):
         logger.info("图片审核插件已卸载")
 
     @filter.event_message_type(filter.EventMessageType.ALL)
+    @filter.custom_filter(GroupMessageFilter, False)
     async def on_message(self, event: AstrMessageEvent):
         """
         监听所有消息事件
         """
+        # Initialize before any early return: the finally block below always runs.
+        pending_violations: list[dict] = []
         try:
             # 获取消息信息
             group_id = str(event.get_group_id()) if event.get_group_id() else None
@@ -314,8 +320,6 @@ class ImageReviewPlugin(Star):
 
             # v1.6.1：同一消息事件内的违规先收集，循环结束后统一批量通报，
             # 修复合并转发消息内多张违规图片被逐张通报（管理群刷屏）的问题
-            pending_violations: list[dict] = []
-
             # v1.6.1：管理员身份查询一次即可（同一事件内同群同用户结果不变），
             # 供循环内审核日志标注使用，避免每张图片一次网络查询
             try:
@@ -328,6 +332,7 @@ class ImageReviewPlugin(Star):
             # 顺序处理所有图片（避免并发过高）
             for image_url, image_md5 in images_to_check:
                 usages: list = []
+                audit_id: int | None = None
 
                 def usage_sink(pid, u):
                     usages.append((pid, u))
@@ -341,6 +346,7 @@ class ImageReviewPlugin(Star):
                         risk_reason,
                         md5_hash,
                         image_data,
+                        is_error,
                     ) = await self._censor_flow.submit_image(
                         image_url,
                         group_id,
@@ -348,11 +354,19 @@ class ImageReviewPlugin(Star):
                         base_expire_hours=base_expire_hours,
                         max_expire_days=max_expire_days,
                         usage_sink=usage_sink,
+                        umo=event.unified_msg_origin,
                     )
 
                     # 记录审核日志（无论结果如何，供 WebUI 统计与浏览，v1.5.0）
                     # 一并记录管理员身份，使审核日志与违规记录的管理员标注口径一致
-                    audit_id = None
+                    # Resolve the provider that actually answered for audit source;
+                    # fall back to the configured provider when no LLM usage was recorded.
+                    audit_source = (
+                        usages[-1][0]
+                        or self._config.get("image_censor_provider", "Aliyun")
+                        if usages
+                        else self._config.get("image_censor_provider", "Aliyun")
+                    )
                     try:
                         audit_id = await self._db.record_audit(
                             group_id,
@@ -361,7 +375,7 @@ class ImageReviewPlugin(Star):
                             md5_hash,
                             risk_level,
                             risk_reason,
-                            source=self._config.get("image_censor_provider", "Aliyun"),
+                            source=audit_source,
                             scene=scene_map.get(image_url, "image"),
                             is_admin=audit_is_admin,
                         )
@@ -369,6 +383,9 @@ class ImageReviewPlugin(Star):
                         logger.error(f"记录审核日志异常: {e}")
 
                     # 处理违规：先收集，循环结束后统一批量通报（v1.6.1）
+                    # Censor/configuration errors are logged and blacklisted by
+                    # CensorFlow, but must not recall or mute users as if a real
+                    # violation had been detected.
                     if risk_level in (RiskLevel.Review, RiskLevel.Block):
                         # 计算感知哈希（仅违规时，供 WebUI 展示十六进制；失败不阻断）
                         phash: str | None = None
@@ -389,12 +406,80 @@ class ImageReviewPlugin(Star):
                                 "image_data": image_data,
                                 "phash": phash,
                                 "dhash": dhash,
+                                "is_censor_error": is_error,
                             }
                         )
                 except CensorError as e:
                     logger.error(f"图片审核异常: {e}")
+                    policy_level = self._censor_flow.error_policy.to_risk_level()
+                    logger.warning(
+                        f"Image censor failed, applying fail-closed policy: {policy_level.name}"
+                    )
+                    try:
+                        await self._db.record_audit(
+                            group_id,
+                            user_id,
+                            user_name,
+                            image_md5,
+                            policy_level,
+                            f"图片审核服务异常: {e}",
+                            source=(
+                                usages[-1][0]
+                                or self._config.get("image_censor_provider", "VLAI")
+                                if usages
+                                else self._config.get("image_censor_provider", "VLAI")
+                            ),
+                            scene=scene_map.get(image_url, "image"),
+                            is_admin=audit_is_admin,
+                        )
+                    except Exception as db_err:
+                        logger.error(f"记录审核异常日志失败: {db_err}")
+                    pending_violations.append(
+                        {
+                            "md5_hash": image_md5 or "unknown",
+                            "image_url": image_url,
+                            "risk_level": policy_level,
+                            "risk_reason": f"图片审核服务异常: {e}",
+                            "image_data": None,
+                            "phash": None,
+                            "dhash": None,
+                            "is_censor_error": True,
+                        }
+                    )
                 except Exception as e:
                     logger.error(f"处理图片异常: {e}")
+                    policy_level = self._censor_flow.error_policy.to_risk_level()
+                    try:
+                        await self._db.record_audit(
+                            group_id,
+                            user_id,
+                            user_name,
+                            image_md5,
+                            policy_level,
+                            f"图片审核异常: {e}",
+                            source=(
+                                usages[-1][0]
+                                or self._config.get("image_censor_provider", "VLAI")
+                                if usages
+                                else self._config.get("image_censor_provider", "VLAI")
+                            ),
+                            scene=scene_map.get(image_url, "image"),
+                            is_admin=audit_is_admin,
+                        )
+                    except Exception as db_err:
+                        logger.error(f"记录审核异常日志失败: {db_err}")
+                    pending_violations.append(
+                        {
+                            "md5_hash": image_md5 or "unknown",
+                            "image_url": image_url,
+                            "risk_level": policy_level,
+                            "risk_reason": f"图片审核异常: {e}",
+                            "image_data": None,
+                            "phash": None,
+                            "dhash": None,
+                            "is_censor_error": True,
+                        }
+                    )
 
                 # v1.6.0：成本记账（遍历本次审核中所有 LLM 调用）。无论该模型是否已配置
                 # 单价都记录用量，使「所有被调用过的模型」都出现在成本概览；未配置单价者
@@ -440,8 +525,14 @@ class ImageReviewPlugin(Star):
                     except Exception as e:
                         logger.debug(f"回写审核成本失败: {e}")
 
+        except CensorError as e:
+            logger.error(f"图片审核异常: {e}")
+        except Exception as e:
+            logger.error(f"消息处理异常: {e}")
+        finally:
             # v1.6.1：统一处理本事件内收集到的所有违规
-            # （处罚/记录逐张执行，通报只发一条，修复合并转发多图多次通报）
+            # （处罚/记录逐张执行，通报只发一条，修复合并转发多图多次通报）。
+            # 放在 finally 中，确保某个异常不会吞掉已收集的结果。
             if pending_violations:
                 await self._violation_handler.handle_violations_batch(
                     event,
@@ -451,11 +542,6 @@ class ImageReviewPlugin(Star):
                     message_id,
                     pending_violations,
                 )
-
-        except CensorError as e:
-            logger.error(f"图片审核异常: {e}")
-        except Exception as e:
-            logger.error(f"消息处理异常: {e}")
 
     def _extract_original_images(
         self, event: AstrMessageEvent
