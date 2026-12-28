@@ -691,9 +691,12 @@ VLAI 使用 AstrBot 已配置的 LLM 提供商进行图片审核：
   - `manual_whitelist` - 人工白名单
   - `manual_blacklist` - 人工黑名单
   - `image_hashes` - 图片哈希值（用于相似图片匹配）
-  - `violation_records` - 违规记录
-  - `user_violation_stats` - 用户违规统计
+  - `violation_records` - 违规记录（长期留痕，不随黑白名单过期自动清理）
+  - `user_violation_stats` - 用户违规统计（用于禁言时长递增，长期保留）
+  - `audit_log` / `llm_cost_log` - 审核日志与成本日志（按 WebUI 保留天数定期清理）
 - `data/image_review/evidence/` - 违规证据图片
+
+> **数据保留与复审说明**：每日定时清理只覆盖过期的黑白名单、图片哈希、审核日志和成本日志；`violation_records`、`user_violation_stats`、`user_profiles` 与证据图片为长期留痕，不会自动清理。审核异常在 `censor_error_policy=review` 下会写入自动黑名单并生成 `risk_level=1`（Review）的审核日志，WebUI 的「待复审 Review」统计仅按该等级过滤，目前没有 approve/reject 审批流转；如需收敛待复审队列，请在人工核实后在 WebUI 删除对应黑名单条目或清理过期记录。
 
 ## 许可证
 

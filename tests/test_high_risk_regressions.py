@@ -281,19 +281,51 @@ def test_censor_error_does_not_recall_or_mute_but_block_policy_intercepts():
             "mute_multiplier": 2,
             "max_mute_duration": 2419200,
         },
-        get_manage_group_id=lambda _gid: "manage-1",
+        get_manage_group_id=lambda _gid: "1",
     )
     admin_manager = types.SimpleNamespace(is_user_admin=AsyncMock(return_value=False))
     handler = ViolationHandler(db, config_manager, admin_manager, "/tmp")
     handler._recall_message = AsyncMock(side_effect=lambda *a: recalled.append(a))
     handler._mute_user = AsyncMock(side_effect=lambda *a: muted.append(a))
     handler._download_evidence_image = AsyncMock(return_value=None)
-    handler._notify_manage_group = AsyncMock(
-        side_effect=lambda *a, **kw: notifications.append(("single", kw))
-    )
-    handler._notify_manage_group_batch = AsyncMock(
-        side_effect=lambda *a, **kw: notifications.append(("batch", kw))
-    )
+    sent = []
+    async def _capture_send(event, manage_group_id, nodes):
+        sent.append((manage_group_id, nodes))
+
+    async def _capture_single(*args, **kwargs):
+        notifications.append(("single", kwargs))
+        await handler._send_forward_nodes(
+            args[0],
+            "1",
+            [
+                types.SimpleNamespace(
+                    content=[
+                        types.SimpleNamespace(
+                            text=(
+                                "审核异常待复审通知"
+                                if kwargs.get("is_censor_error")
+                                else "违规图片检测通知"
+                            )
+                            + " "
+                            + handler._build_action_str(
+                                kwargs.get("is_admin", False),
+                                kwargs.get("auto_recall", True),
+                                kwargs.get("auto_mute", True),
+                                kwargs.get("mute_duration", 0),
+                                kwargs.get("is_censor_error", False),
+                            )
+                        )
+                    ]
+                )
+            ],
+        )
+
+    async def _capture_batch(*args, **kwargs):
+        notifications.append(("batch", kwargs))
+
+    handler._send_forward_nodes = AsyncMock(side_effect=_capture_send)
+    handler._notify_manage_group = AsyncMock(side_effect=_capture_single)
+    handler._notify_manage_group_batch = AsyncMock(side_effect=_capture_batch)
     event = types.SimpleNamespace()
 
     def _item(md5, reason, level=RiskLevel.Block, is_error=False):
@@ -309,30 +341,32 @@ def test_censor_error_does_not_recall_or_mute_but_block_policy_intercepts():
         }
 
     # Real high-risk hit still recalls, mutes, counts as violation, and notifies.
-    asyncio.run(handler.handle_violations_batch(event, "g1", "u1", "User", "m1", [_item("h1", "色情")]))
+    asyncio.run(handler.handle_violations_batch(event, "g1", "1", "User", "m1", [_item("h1", "色情")]))
     assert len(recalled) == 1 and len(muted) == 1
     assert recorded[-1]["risk_level"] == RiskLevel.Block
     assert recorded[-1]["update_stats"] is True
     assert notifications[-1][1]["is_censor_error"] is False
-    assert "违规图片检测通知" in notifications[-1][0][7] if False else True
+    assert "违规图片检测通知" in sent[-1][1][0].content[0].text
 
     # review-policy censor error: no recall, no mute, no violation count, separate notice.
     recorded.clear(); recalled.clear(); muted.clear(); notifications.clear()
     asyncio.run(
         handler.handle_violations_batch(
-            event, "g1", "u1", "User", "m2",
+            event, "g1", "1", "User", "m2",
             [_item("h2", "图片审核服务异常", level=RiskLevel.Review, is_error=True)],
         )
     )
     assert recalled == [] and muted == []
     assert recorded[-1]["update_stats"] is False
     assert notifications[-1][1]["is_censor_error"] is True
+    assert "审核异常待复审通知" in sent[-1][1][0].content[0].text
+    assert "记录待复审" in sent[-1][1][0].content[0].text
 
     # block-policy censor error: intercepted (recalled), no mute, no violation count.
     recorded.clear(); recalled.clear(); muted.clear(); notifications.clear()
     asyncio.run(
         handler.handle_violations_batch(
-            event, "g1", "u1", "User", "m3",
+            event, "g1", "1", "User", "m3",
             [_item("h3", "图片审核服务异常", level=RiskLevel.Block, is_error=True)],
         )
     )
