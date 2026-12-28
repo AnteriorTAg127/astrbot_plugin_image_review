@@ -15,6 +15,7 @@ import aiohttp
 
 from ..database import RiskLevel
 from .censor_base import CensorBase, CensorError
+from .error_policy import CENSOR_ERROR
 
 
 class AliyunCensor(CensorBase):
@@ -262,7 +263,7 @@ class AliyunCensor(CensorBase):
         image_data: bytes | None = None,
         usage_sink=None,
         umo: str | None = None,
-    ) -> tuple[RiskLevel, set[str]]:
+    ) -> tuple[RiskLevel, set[str], object | None]:
         """
         对图片进行内容审核
 
@@ -273,12 +274,12 @@ class AliyunCensor(CensorBase):
             umo: 兼容基类签名；Aliyun 不经 LLM，忽略此参数
 
         Returns:
-            (风险等级, 风险描述集合)
+            (风险等级, 风险描述集合, 结构化审核异常标记或 None)
         """
         await self.initialize()
 
         if image.startswith("base64://"):
-            return RiskLevel.Review, {"阿里云接口暂不支持base64图片"}
+            return RiskLevel.Review, {"阿里云接口暂不支持base64图片"}, CENSOR_ERROR
 
         if not image.startswith("http"):
             raise CensorError(
@@ -312,11 +313,11 @@ class AliyunCensor(CensorBase):
                         reason_words_set.add(item["Description"])
 
             if risk_level in ("none", "low"):
-                return RiskLevel.Pass, reason_words_set
+                return RiskLevel.Pass, reason_words_set, None
             elif risk_level == "high":
-                return RiskLevel.Block, reason_words_set
+                return RiskLevel.Block, reason_words_set, None
             else:
-                return RiskLevel.Review, reason_words_set
+                return RiskLevel.Review, reason_words_set, None
 
         except CensorError:
             raise

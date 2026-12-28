@@ -7,6 +7,11 @@ from abc import ABC, abstractmethod
 from enum import Enum
 from typing import Any
 
+from .error_policy import CENSOR_ERROR
+
+# Re-exported for censor implementations that return a structured error marker.
+__all__ = ["RiskLevel", "CensorError", "CensorBase", "CENSOR_ERROR"]
+
 
 class RiskLevel(Enum):
     """风险等级枚举"""
@@ -56,7 +61,7 @@ class CensorBase(ABC):
         image_data: bytes | None = None,
         usage_sink: "Any | None" = None,
         umo: str | None = None,
-    ) -> tuple[RiskLevel, set[str]]:
+    ) -> tuple[RiskLevel, set[str], object | None]:
         """
         检测图片内容
 
@@ -69,7 +74,8 @@ class CensorBase(ABC):
             umo: unified_msg_origin，用于解析当前会话默认 LLM 提供商
 
         Returns:
-            (风险等级, 风险描述集合)
+            (风险等级, 风险描述集合, 可选的结构化审核异常标记 CENSOR_ERROR)
+            第三个元素为 CENSOR_ERROR 表示服务/解析失败而非真实违规。
         """
         pass
 

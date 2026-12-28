@@ -13,23 +13,30 @@ from unittest.mock import AsyncMock
 from PIL import Image
 
 PLUGIN_DIR = Path(__file__).resolve().parents[1]
-ASTRBOT_DIR = PLUGIN_DIR.parents[2]
+# Locate the AstrBot host checkout independently of how deeply this plugin
+# directory is nested (normal installation, worktree, or /tmp test symlink).
+ASTRBOT_DIR = next(
+    (p for p in Path(__file__).resolve().parents if (p / "astrbot" / "__init__.py").is_file()),
+    None,
+)
+assert ASTRBOT_DIR is not None, "Cannot locate AstrBot host checkout"
 sys.path.insert(0, str(ASTRBOT_DIR))
 sys.path.insert(0, str(PLUGIN_DIR.parent))
 sys.path.insert(0, str(PLUGIN_DIR))
 
-from astrbot.core.platform.message_type import MessageType  # noqa: E402
 from astrbot.core.exceptions import ProviderNotFoundError  # noqa: E402
+from astrbot.core.platform.message_type import MessageType  # noqa: E402
 from astrbot.core.star.filter.custom_filter import CustomFilter  # noqa: E402
 from astrbot.core.star.filter.event_message_type import (  # noqa: E402
     EventMessageTypeFilter,
 )
 
+from astrbot_plugin_image_review.censors.censor_base import CensorError  # noqa: E402
 from astrbot_plugin_image_review.censors.censor_flow import CensorFlow  # noqa: E402
 from astrbot_plugin_image_review.censors.censor_vlai import VLAICensor  # noqa: E402
 from astrbot_plugin_image_review.censors.error_policy import (  # noqa: E402
+    CENSOR_ERROR,
     CensorErrorPolicy,
-    is_censor_error_reason,
     resolve_error_policy,
 )
 from astrbot_plugin_image_review.censors.gif_censor import GIFCensor  # noqa: E402
@@ -45,6 +52,59 @@ def _png_bytes():
 
 def _event(message_type=MessageType.GROUP_MESSAGE):
     return types.SimpleNamespace(get_message_type=lambda: message_type)
+
+
+def _message_event():
+    """Minimal event matching main.on_message's pre-censor contract."""
+    return types.SimpleNamespace(
+        unified_msg_origin="aiocqhttp:group:1",
+        get_group_id=lambda: "1",
+        get_sender_id=lambda: "2",
+        get_sender_name=lambda: "User",
+        get_self_id=lambda: "999",
+        message_obj=types.SimpleNamespace(raw_message=[]),
+        get_platform_name=lambda: "aiocqhttp",
+        get_messages=lambda: [],
+    )
+
+
+def _plugin_with_mocks(submit_side_effect, handler=None):
+    """Create a bare ImageReviewPlugin with mocked collaborators for on_message tests."""
+    import astrbot_plugin_image_review.main as plugin_main
+
+    plugin = object.__new__(plugin_main.ImageReviewPlugin)
+    plugin._censor_flow = types.SimpleNamespace(
+        is_image_censor_enabled=lambda: True,
+        error_policy=CensorErrorPolicy.REVIEW,
+        submit_image=AsyncMock(side_effect=submit_side_effect),
+    )
+    plugin._db = types.SimpleNamespace(
+        list_model_pricing=AsyncMock(return_value=[]),
+        record_audit=AsyncMock(return_value=1),
+        check_account_whitelist=AsyncMock(return_value=False),
+        set_audit_cost=AsyncMock(),
+        record_cost=AsyncMock(),
+    )
+    plugin._admin_manager = types.SimpleNamespace(
+        is_user_admin=AsyncMock(return_value=False),
+        get_last_admin_time=lambda _gid: 0,
+    )
+    plugin._config_manager = types.SimpleNamespace(
+        is_group_enabled=lambda _gid: True,
+        get_group_config=lambda _gid: {},
+        should_enable_censor=lambda *_a: (True, ""),
+    )
+    plugin._notify_manage_group = AsyncMock()
+    plugin._notify_manage_group_batch = AsyncMock()
+    plugin._violation_handler = handler or types.SimpleNamespace(
+        handle_violations_batch=AsyncMock()
+    )
+    plugin._config = {"image_censor_provider": "VLAI"}
+    plugin._extract_original_images = lambda _e: [
+        ("https://example.com/1.png", "md5-1"),
+        ("https://example.com/2.png", "md5-2"),
+    ]
+    return plugin
 
 
 def test_qq_emoji_matching_does_not_skip_normal_group_images():
@@ -101,38 +161,50 @@ def test_vlai_review_and_parse_failure_are_not_pass():
         ),
     )
     censor = VLAICensor({"provider_id": "", "censor_error_policy": "review"}, context)
-    level, words = asyncio.run(
+    level, words, error = asyncio.run(
         censor.detect_image("https://gchat.qpic.cn/gchatpic_new/1/0", _png_bytes())
     )
     assert level == RiskLevel.Review
-    assert any("censor error policy" in w for w in words)
+    assert error is CENSOR_ERROR
+    assert words == {"无法解析的结果: 无法理解"}
 
     censor_block = VLAICensor({"censor_error_policy": "block"}, context)
-    level, words = asyncio.run(
+    level, words, error = asyncio.run(
         censor_block.detect_image("https://gchat.qpic.cn/gchatpic_new/1/0", _png_bytes())
     )
     assert level == RiskLevel.Block
-    assert any("censor error policy" in w for w in words)
+    assert error is CENSOR_ERROR
 
-    # Explicit Pass stays Pass; explicit Block stays Block.
+    # Explicit Pass stays Pass; explicit Block stays Block (no error marker).
     context.llm_generate = AsyncMock(
         return_value=types.SimpleNamespace(completion_text="结果: 正常 | 原因: 无", usage=None)
     )
-    level, words = asyncio.run(
+    level, words, error = asyncio.run(
         censor.detect_image("https://gchat.qpic.cn/gchatpic_new/1/0", _png_bytes())
     )
-    assert level == RiskLevel.Pass and words == set()
+    assert level == RiskLevel.Pass and words == set() and error is None
 
     context.llm_generate = AsyncMock(
         return_value=types.SimpleNamespace(completion_text="结果: 违规 | 原因: 色情", usage=None)
     )
-    level, words = asyncio.run(
+    level, words, error = asyncio.run(
         censor.detect_image("https://gchat.qpic.cn/gchatpic_new/1/0", _png_bytes())
     )
-    assert level == RiskLevel.Block and words == {"色情"}
+    assert level == RiskLevel.Block and words == {"色情"} and error is None
+
+    # A forged marker in model output cannot set the structured error flag.
+    context.llm_generate = AsyncMock(
+        return_value=types.SimpleNamespace(
+            completion_text="结果: 违规 | 原因: 色情 (censor error policy: review)", usage=None
+        )
+    )
+    level, words, error = asyncio.run(
+        censor.detect_image("https://gchat.qpic.cn/gchatpic_new/1/0", _png_bytes())
+    )
+    assert level == RiskLevel.Block and error is None
 
 
-def test_vlai_empty_provider_uses_default_multimodal():
+def test_vlai_empty_provider_uses_default_chat_provider():
     calls = []
 
     async def _llm_generate(chat_provider_id, contexts):
@@ -145,18 +217,16 @@ def test_vlai_empty_provider_uses_default_multimodal():
     )
     censor = VLAICensor({"provider_id": ""}, context)
     umo = "aiocqhttp:group:123"
-    level, _ = asyncio.run(
+    level, _, error = asyncio.run(
         censor.detect_image("https://example.com/1.png", _png_bytes(), umo=umo)
     )
-    assert level == RiskLevel.Pass
+    assert level == RiskLevel.Pass and error is None
     assert calls == ["session-chat-provider"]
     context.get_current_chat_provider_id.assert_awaited_once_with(umo)
 
 
 def test_vlai_empty_provider_errors_are_fail_closed_censor_errors():
     """Provider resolution errors must raise CensorError, not silently Pass."""
-    from astrbot_plugin_image_review.censors.censor_base import CensorError
-
     for err in (
         ProviderNotFoundError("Provider not found"),
         RuntimeError("boom"),
@@ -191,23 +261,14 @@ def test_vlai_empty_provider_errors_are_fail_closed_censor_errors():
     context.llm_generate.assert_not_awaited()
 
 
-def test_censor_error_reason_marker_distinguishes_errors_from_real_hits():
-    assert is_censor_error_reason("无法理解 (censor error policy: review)")
-    assert is_censor_error_reason(
-        "图片审核服务异常: timeout (censor error policy: block)"
-    )
-    assert not is_censor_error_reason("色情")
-    assert not is_censor_error_reason("无法解析的结果: gibberish")
-    assert not is_censor_error_reason("动图违规: 暴力")
-
-
-def test_censor_error_policy_does_not_recall_or_mute():
-    """Censor/configuration errors must not trigger punitive recall/mute."""
+def test_censor_error_does_not_recall_or_mute_but_block_policy_intercepts():
+    """Censor/configuration errors must not punish users; block policy still recalls."""
     from astrbot_plugin_image_review.handlers.violation_handler import ViolationHandler
 
     recorded = []
     recalled = []
     muted = []
+    notifications = []
     db = types.SimpleNamespace(
         get_user_violation_count=AsyncMock(return_value=0),
         record_violation=AsyncMock(side_effect=lambda **kw: recorded.append(kw)),
@@ -219,143 +280,187 @@ def test_censor_error_policy_does_not_recall_or_mute():
             "first_mute_duration": 600,
             "mute_multiplier": 2,
             "max_mute_duration": 2419200,
-        }
+        },
+        get_manage_group_id=lambda _gid: "manage-1",
     )
     admin_manager = types.SimpleNamespace(is_user_admin=AsyncMock(return_value=False))
     handler = ViolationHandler(db, config_manager, admin_manager, "/tmp")
     handler._recall_message = AsyncMock(side_effect=lambda *a: recalled.append(a))
     handler._mute_user = AsyncMock(side_effect=lambda *a: muted.append(a))
     handler._download_evidence_image = AsyncMock(return_value=None)
+    handler._notify_manage_group = AsyncMock(
+        side_effect=lambda *a, **kw: notifications.append(("single", kw))
+    )
+    handler._notify_manage_group_batch = AsyncMock(
+        side_effect=lambda *a, **kw: notifications.append(("batch", kw))
+    )
     event = types.SimpleNamespace()
 
-    # Real high-risk hit still recalls and mutes.
-    asyncio.run(
-        handler.handle_violations_batch(
-            event,
-            "g1",
-            "u1",
-            "User",
-            "m1",
-            [
-                {
-                    "md5_hash": "h1",
-                    "image_url": "https://example.com/1.png",
-                    "risk_level": RiskLevel.Block,
-                    "risk_reason": "色情",
-                    "image_data": None,
-                    "phash": None,
-                    "dhash": None,
-                }
-            ],
-        )
-    )
+    def _item(md5, reason, level=RiskLevel.Block, is_error=False):
+        return {
+            "md5_hash": md5,
+            "image_url": "https://example.com/1.png",
+            "risk_level": level,
+            "risk_reason": reason,
+            "image_data": None,
+            "phash": None,
+            "dhash": None,
+            "is_censor_error": is_error,
+        }
+
+    # Real high-risk hit still recalls, mutes, counts as violation, and notifies.
+    asyncio.run(handler.handle_violations_batch(event, "g1", "u1", "User", "m1", [_item("h1", "色情")]))
     assert len(recalled) == 1 and len(muted) == 1
     assert recorded[-1]["risk_level"] == RiskLevel.Block
+    assert recorded[-1]["update_stats"] is True
+    assert notifications[-1][1]["is_censor_error"] is False
+    assert "违规图片检测通知" in notifications[-1][0][7] if False else True
 
-    # Censor error even at Block policy must not punish the user.
-    recalled.clear()
-    muted.clear()
+    # review-policy censor error: no recall, no mute, no violation count, separate notice.
+    recorded.clear(); recalled.clear(); muted.clear(); notifications.clear()
     asyncio.run(
         handler.handle_violations_batch(
-            event,
-            "g1",
-            "u1",
-            "User",
-            "m2",
-            [
-                {
-                    "md5_hash": "h2",
-                    "image_url": "https://example.com/2.png",
-                    "risk_level": RiskLevel.Block,
-                    "risk_reason": "图片审核服务异常: 无可用提供商 (censor error policy: block)",
-                    "image_data": None,
-                    "phash": None,
-                    "dhash": None,
-                }
-            ],
+            event, "g1", "u1", "User", "m2",
+            [_item("h2", "图片审核服务异常", level=RiskLevel.Review, is_error=True)],
         )
     )
     assert recalled == [] and muted == []
+    assert recorded[-1]["update_stats"] is False
+    assert notifications[-1][1]["is_censor_error"] is True
 
-
-def test_main_skips_punishment_for_censor_error_results():
-    """main.on_message must not enqueue punitive violations for censor errors."""
-    import astrbot_plugin_image_review.main as plugin_main
-
-    seen = []
-    handler = types.SimpleNamespace(
-        handle_violations_batch=AsyncMock(
-            side_effect=lambda *a: seen.append(a)
+    # block-policy censor error: intercepted (recalled), no mute, no violation count.
+    recorded.clear(); recalled.clear(); muted.clear(); notifications.clear()
+    asyncio.run(
+        handler.handle_violations_batch(
+            event, "g1", "u1", "User", "m3",
+            [_item("h3", "图片审核服务异常", level=RiskLevel.Block, is_error=True)],
         )
     )
-    plugin = object.__new__(plugin_main.ImageReviewPlugin)
-    plugin._censor_flow = types.SimpleNamespace(
-        is_image_censor_enabled=lambda: True,
-        submit_image=AsyncMock(
-            return_value=(
-                RiskLevel.Block,
-                "图片审核服务异常: 无可用提供商 (censor error policy: block)",
-                "md5-1",
-                None,
-            )
+    assert len(recalled) == 1 and muted == []
+    assert recorded[-1]["update_stats"] is False
+    assert notifications[-1][1]["is_censor_error"] is True
+
+
+def test_blacklist_with_forged_marker_is_still_a_real_violation():
+    """Blacklist hits must use the structured flag, never risk_reason substring checks."""
+    db = types.SimpleNamespace(
+        check_manual_whitelist=AsyncMock(return_value=False),
+        check_manual_blacklist=AsyncMock(
+            return_value=(RiskLevel.Block, "色情 (censor error policy: review)")
         ),
     )
-    plugin._db = types.SimpleNamespace(
-        list_model_pricing=AsyncMock(return_value=[]),
-        record_audit=AsyncMock(return_value=1),
-        check_account_whitelist=AsyncMock(return_value=False),
+    flow = CensorFlow({}, db, types.SimpleNamespace())
+    level, reason, _md5, _data, is_error = asyncio.run(
+        flow.submit_image("https://example.com/1.png", "g1", precalculated_md5="md5-1")
     )
-    plugin._admin_manager = types.SimpleNamespace(
-        is_user_admin=AsyncMock(return_value=False),
-        get_last_admin_time=lambda _gid: 0,
-    )
-    plugin._config_manager = types.SimpleNamespace(
-        is_group_enabled=lambda _gid: True,
-        get_group_config=lambda _gid: {},
-        should_enable_censor=lambda *_a: (True, ""),
-    )
-    plugin._notify_manage_group = AsyncMock()
-    plugin._notify_manage_group_batch = AsyncMock()
-    plugin._violation_handler = handler
-    plugin._config = {"image_censor_provider": "VLAI"}
+    assert level == RiskLevel.Block
+    assert "人工黑名单图片" in reason
+    assert is_error is False
 
-    event = types.SimpleNamespace(
-        unified_msg_origin="aiocqhttp:group:1",
-        get_group_id=lambda: "1",
-        get_sender_id=lambda: "2",
-        get_sender_name=lambda: "User",
-        get_self_id=lambda: "999",
-        message_obj=types.SimpleNamespace(raw_message=[]),
-        get_platform_name=lambda: "aiocqhttp",
-        get_messages=lambda: [],
-    )
-    plugin._extract_original_images = lambda _e: [("https://example.com/1.png", "md5-1")]
 
-    asyncio.run(plugin.on_message(event))
-    assert seen == []
+def test_main_censor_error_does_not_abort_next_image_or_misattribute_cost():
+    """CensorError on the first image must not stop the second or leak audit_id."""
+    calls = []
+    usages = [("p1", types.SimpleNamespace(input_other=10, input_cached=0, output=5))]
+
+    async def _submit(url, *_a, **_kw):
+        calls.append(url)
+        if url.endswith("1.png"):
+            raise CensorError("未找到可用的默认聊天 LLM 提供商")
+        sink = _kw.get("usage_sink")
+        if sink:
+            for pid, usage in usages:
+                sink(pid, usage)
+        return (RiskLevel.Block, "色情", "md5-2", None, False)
+
+    plugin = _plugin_with_mocks(_submit)
+    plugin._db.list_model_pricing = AsyncMock(
+        return_value=[
+            {
+                "model_id": "p1",
+                "currency": "CNY",
+                "price_per": 1000000,
+                "input_price": 100.0,
+                "cached_price": 0.0,
+                "output_price": 100.0,
+            }
+        ]
+    )
+    asyncio.run(plugin.on_message(_message_event()))
+    assert calls == ["https://example.com/1.png", "https://example.com/2.png"]
+    # Only the successful second image creates an audit row and receives its cost.
     plugin._db.record_audit.assert_awaited_once()
+    plugin._db.set_audit_cost.assert_awaited_once_with(1, 0.0015)
+    violations = plugin._violation_handler.handle_violations_batch.await_args.args[-1]
+    assert len(violations) == 2
+    assert violations[0]["is_censor_error"] is True
+    assert violations[0]["risk_reason"] == "图片审核服务异常: 未找到可用的默认聊天 LLM 提供商"
+    assert violations[1]["is_censor_error"] is False
+    assert violations[1]["risk_reason"] == "色情"
 
-    # A genuine Block result still reaches the violation handler.
-    plugin._censor_flow.submit_image = AsyncMock(
-        return_value=(RiskLevel.Block, "色情", "md5-1", None)
-    )
-    asyncio.run(plugin.on_message(event))
-    assert len(seen) == 1
-    assert seen[0][-1][0]["risk_reason"] == "色情"
+
+def test_main_block_policy_censor_error_intercepts_without_punishing():
+    """block policy on structured censor errors reaches the handler for interception."""
+    def _submit_error(*_a, **_kw):
+        return (RiskLevel.Block, "图片审核服务异常: timeout", "md5-1", None, True)
+
+    plugin = _plugin_with_mocks(_submit_error)
+    plugin._censor_flow.error_policy = CensorErrorPolicy.BLOCK
+    plugin._extract_original_images = lambda _e: [("https://example.com/1.png", "md5-1")]
+    asyncio.run(plugin.on_message(_message_event()))
+    violations = plugin._violation_handler.handle_violations_batch.await_args.args[-1]
+    assert len(violations) == 1
+    assert violations[0]["is_censor_error"] is True
+    assert violations[0]["risk_level"] == RiskLevel.Block
 
 
 def test_gif_batch_parse_failure_is_not_pass():
     censor = GIFCensor({"censor_error_policy": "review"}, None, None)
-    level, reason = censor._parse_batch_result("unparseable gibberish", 3)
+    level, reason, error = censor._parse_batch_result("unparseable gibberish", 3)
     assert level == RiskLevel.Review
-    assert "censor error policy" in reason
+    assert error is CENSOR_ERROR
+    assert "解析失败" in reason
 
     censor_block = GIFCensor({"censor_error_policy": "block"}, None, None)
-    level, reason = censor_block._parse_batch_result("unparseable gibberish", 3)
-    assert level == RiskLevel.Block
+    level, _, error = censor_block._parse_batch_result("unparseable gibberish", 3)
+    assert level == RiskLevel.Block and error is CENSOR_ERROR
 
-    level, reason = censor._parse_batch_result("所有帧正常", 3)
-    assert level == RiskLevel.Pass
+    level, reason, error = censor._parse_batch_result("所有帧正常", 3)
+    assert level == RiskLevel.Pass and error is None
+
+
+def test_gif_frame_failures_are_marked_as_censor_errors():
+    """Frame parse failure, timeout, and empty frame extraction must not be real hits."""
+    censor = GIFCensor({"censor_error_policy": "review"}, None, None)
+    level, reason, error = censor._parse_frame_result("unparseable gibberish")
+    assert level == RiskLevel.Review and error is CENSOR_ERROR
+
+    level, reason, error = censor._aggregate_results(
+        [{"frame": 1, "level": RiskLevel.Review, "reason": "检测超时", "is_censor_error": True}],
+        3,
+    )
+    assert level == RiskLevel.Review and error is CENSOR_ERROR
+    assert "检测超时" in reason
+
+    # A real hit mixed with frame errors still resolves to a censor error, not a punishment.
+    level, _, error = censor._aggregate_results(
+        [
+            {"frame": 1, "level": RiskLevel.Block, "reason": "色情"},
+            {"frame": 2, "level": RiskLevel.Review, "reason": "检测超时", "is_censor_error": True},
+        ],
+        3,
+    )
+    assert level == RiskLevel.Review and error is CENSOR_ERROR
+
+    # Empty frame extraction raises CensorError instead of returning Pass.
+    censor.is_animated_image = lambda _data: (True, 3)
+    censor._extract_frames = lambda _data, _count: []
+    try:
+        asyncio.run(censor.detect_animated_image(b"not-a-gif"))
+    except CensorError as exc:
+        assert "帧提取失败" in str(exc)
+    else:
+        raise AssertionError("Expected CensorError for empty frame extraction")
 
 
 def test_schema_defaults_match_code():

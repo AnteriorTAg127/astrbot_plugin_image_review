@@ -15,7 +15,6 @@ from astrbot.api import logger
 from astrbot.api.event import AstrMessageEvent
 from astrbot.api.message_components import Image, Node, Plain
 
-from ..censors.error_policy import is_censor_error_reason
 from ..database import DatabaseManager, RiskLevel
 from ..utils.image_utils import ImageUtils
 from ..utils.message_utils import MessageUtils
@@ -134,6 +133,7 @@ class ViolationHandler:
         phash: str | None = None,
         dhash: str | None = None,
         recall_message: bool = True,
+        is_censor_error: bool = False,
     ) -> dict | None:
         """
         单张违规的处罚与记录（不含通报），v1.6.1 抽出供单张/批量共用
@@ -155,6 +155,7 @@ class ViolationHandler:
             phash: 感知哈希（可选）
             dhash: 差异哈希（可选）
             recall_message: 是否执行撤回（批量处理同一条消息时仅首次撤回）
+            is_censor_error: 是否为审核服务/配置异常（非真实违规）
 
         Returns:
             dict(is_admin, mute_duration, violation_count, evidence_path, recalled)；
@@ -201,17 +202,20 @@ class ViolationHandler:
                     "violation_count": 0,
                     "evidence_path": evidence_path,
                     "recalled": False,
+                    "is_censor_error": is_censor_error,
                 }
 
             # Censor/configuration errors are logged and blacklisted for review,
             # but must never recall messages or mute users as a real hit would.
-            is_censor_error = is_censor_error_reason(risk_reason)
+            # With the "block" policy they are still intercepted (recalled),
+            # but never muted nor counted as a user violation.
+            recall_on_error = is_censor_error and risk_level == RiskLevel.Block
 
             # 1. 自动撤回违规图片（批量处理同一条消息时仅首次执行）
             recalled = False
             if (
                 recall_message
-                and not is_censor_error
+                and (not is_censor_error or recall_on_error)
                 and group_config.get("auto_recall", True)
             ):
                 await self._recall_message(event, message_id)
@@ -234,6 +238,7 @@ class ViolationHandler:
                 mute_duration = 0
 
             # 4. 记录违规（含用户名与证据路径，v1.5.0）
+            # 审核服务/配置异常不累加用户违规次数与统计
             await self._db.record_violation(
                 user_id=user_id,
                 group_id=group_id,
@@ -247,10 +252,12 @@ class ViolationHandler:
                 evidence_path=evidence_path,
                 phash=phash,
                 dhash=dhash,
+                update_stats=not is_censor_error,
             )
 
             # 违规次数+1（因为刚记录的违规）
-            violation_count += 1
+            if not is_censor_error:
+                violation_count += 1
 
             logger.info(
                 f"处理违规图片: 用户={user_id}, 群={group_id}, "
@@ -263,6 +270,7 @@ class ViolationHandler:
                 "violation_count": violation_count,
                 "evidence_path": evidence_path,
                 "recalled": recalled,
+                "is_censor_error": is_censor_error,
             }
 
         except Exception as e:
@@ -292,9 +300,10 @@ class ViolationHandler:
             user_id: 用户ID
             user_name: 用户名
             message_id: 消息ID
-            items: 违规图片列表，每项为 dict，含:
+                items: 违规图片列表，每项为 dict，含:
                 md5_hash(str)、image_url(str)、risk_level(RiskLevel)、
                 risk_reason(str)、image_data(bytes|None)、phash(str|None)、dhash(str|None)
+                is_censor_error(bool, 可选，审核服务/配置异常标记)
         """
         if not items:
             return
@@ -322,6 +331,7 @@ class ViolationHandler:
                     phash=item.get("phash"),
                     dhash=item.get("dhash"),
                     recall_message=auto_recall and not recall_done,
+                    is_censor_error=bool(item.get("is_censor_error", False)),
                 )
                 if result is None:
                     continue
@@ -335,6 +345,7 @@ class ViolationHandler:
             # 单张：与 v1.6.0 完全一致的通报格式
             if len(results) == 1:
                 item, result = results[0]
+                is_error = result["is_censor_error"]
                 await self._notify_manage_group(
                     event,
                     group_id,
@@ -347,15 +358,17 @@ class ViolationHandler:
                     mute_duration=result["mute_duration"],
                     violation_count=result["violation_count"],
                     is_admin=result["is_admin"],
-                    auto_recall=auto_recall,
+                    auto_recall=auto_recall and (not is_error or result["recalled"]),
                     auto_mute=auto_mute,
                     evidence_path=result["evidence_path"],
+                    is_censor_error=is_error,
                 )
                 return
 
             # 多张：一次汇总通报（禁言时长/违规次数取最后一张的处理结果，
             # 与现状逐张处理时通报内容一致——禁言时长随违规次数递增而变长）
             _, last_result = results[-1]
+            any_error = any(result["is_censor_error"] for _, result in results)
             await self._notify_manage_group_batch(
                 event,
                 group_id,
@@ -374,8 +387,10 @@ class ViolationHandler:
                 mute_duration=last_result["mute_duration"],
                 violation_count=last_result["violation_count"],
                 is_admin=last_result["is_admin"],
-                auto_recall=auto_recall,
+                auto_recall=auto_recall
+                and (not any_error or any(r["recalled"] for _, r in results)),
                 auto_mute=auto_mute,
+                is_censor_error=any_error,
             )
 
         except Exception as e:
@@ -449,6 +464,7 @@ class ViolationHandler:
         auto_recall: bool = True,
         auto_mute: bool = True,
         evidence_path: str | None = None,
+        is_censor_error: bool = False,
     ) -> None:
         """
         通知管理群
@@ -468,6 +484,7 @@ class ViolationHandler:
             auto_recall: 是否自动撤回
             auto_mute: 是否自动禁言
             evidence_path: 已保存的证据图片路径（v1.5.0 起由 handle_violation 统一保存）
+            is_censor_error: 是否为审核服务/配置异常（非真实违规）
         """
         try:
             manage_group_id = self._config_manager.get_manage_group_id(group_id)
@@ -475,7 +492,7 @@ class ViolationHandler:
                 return
 
             action_str = self._build_action_str(
-                is_admin, auto_recall, auto_mute, mute_duration
+                is_admin, auto_recall, auto_mute, mute_duration, is_censor_error
             )
 
             # 构建违规信息（新格式）
@@ -484,11 +501,11 @@ class ViolationHandler:
             )
             admin_tag = " [管理员/群主]" if is_admin else ""
             violation_info = (
-                f"⚠️ 违规图片检测通知\n"
+                f"⚠️ {'审核异常待复审通知' if is_censor_error else '违规图片检测通知'}\n"
                 f"━━━━━━━━━━━━━━━\n"
                 f"1️⃣ 昵称: {user_name}{admin_tag}\n"
                 f"2️⃣ QQ号: {user_id}\n"
-                f"3️⃣ 违规次数: 第{violation_count}次\n"
+                f"3️⃣ {'当前违规次数' if is_censor_error else '违规次数'}: 第{violation_count}次\n"
                 f"4️⃣ 本次违规时间: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n"
                 f"5️⃣ 处理措施: {action_str}\n"
                 f"━━━━━━━━━━━━━━━\n"
@@ -511,7 +528,12 @@ class ViolationHandler:
             logger.error(f"通知管理群失败: {e}")
 
     def _build_action_str(
-        self, is_admin: bool, auto_recall: bool, auto_mute: bool, mute_duration: int
+        self,
+        is_admin: bool,
+        auto_recall: bool,
+        auto_mute: bool,
+        mute_duration: int,
+        is_censor_error: bool = False,
     ) -> str:
         """
         格式化处理措施文案（单张/批量通报共用，v1.6.1 抽出）
@@ -521,9 +543,16 @@ class ViolationHandler:
             auto_recall: 是否自动撤回
             auto_mute: 是否自动禁言
             mute_duration: 禁言时长（秒）
+            is_censor_error: 是否为审核服务/配置异常（非真实违规）
         """
         if is_admin:
             return "无（管理员/群主身份，不执行处罚）"
+        if is_censor_error:
+            return (
+                "撤回图片（审核异常直接拦截，不处罚）"
+                if auto_recall
+                else "记录待复审（审核异常，不处罚）"
+            )
         recall_str = "撤回图片" if auto_recall else "未开启撤回"
         if auto_mute and mute_duration > 0:
             if mute_duration < 60:
@@ -598,6 +627,7 @@ class ViolationHandler:
         is_admin: bool = False,
         auto_recall: bool = True,
         auto_mute: bool = True,
+        is_censor_error: bool = False,
     ) -> None:
         """
         通知管理群（批量违规，v1.6.1）
@@ -616,6 +646,7 @@ class ViolationHandler:
             is_admin: 是否为管理员/群主
             auto_recall: 是否自动撤回
             auto_mute: 是否自动禁言
+            is_censor_error: 是否包含审核服务/配置异常（非真实违规）
         """
         try:
             manage_group_id = self._config_manager.get_manage_group_id(group_id)
@@ -624,7 +655,7 @@ class ViolationHandler:
 
             total = len(images)
             action_str = self._build_action_str(
-                is_admin, auto_recall, auto_mute, mute_duration
+                is_admin, auto_recall, auto_mute, mute_duration, is_censor_error
             )
             evidence_count = sum(1 for img in images if img[4])
             evidence_path_str = (
@@ -632,11 +663,11 @@ class ViolationHandler:
             )
             admin_tag = " [管理员/群主]" if is_admin else ""
             summary = (
-                f"⚠️ 违规图片检测通知（共 {total} 张）\n"
+                f"⚠️ {'审核异常待复审通知' if is_censor_error else '违规图片检测通知'}（共 {total} 张）\n"
                 f"━━━━━━━━━━━━━━━\n"
                 f"1️⃣ 昵称: {user_name}{admin_tag}\n"
                 f"2️⃣ QQ号: {user_id}\n"
-                f"3️⃣ 违规次数: 第{violation_count}次\n"
+                f"3️⃣ {'当前违规次数' if is_censor_error else '违规次数'}: 第{violation_count}次\n"
                 f"4️⃣ 本次违规时间: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n"
                 f"5️⃣ 处理措施: {action_str}\n"
                 f"━━━━━━━━━━━━━━━{evidence_path_str}"

@@ -19,7 +19,6 @@ from astrbot.core.star.filter.custom_filter import CustomFilter
 from astrbot.core.utils.astrbot_path import get_astrbot_plugin_data_path
 
 from .censors import CensorError, CensorFlow, download_image
-from .censors.error_policy import is_censor_error_reason
 from .database import DatabaseManager, RiskLevel
 from .handlers import AdminManager, ConfigManager, ViolationHandler
 from .utils import ImageUtils, MessageUtils
@@ -333,6 +332,7 @@ class ImageReviewPlugin(Star):
             # 顺序处理所有图片（避免并发过高）
             for image_url, image_md5 in images_to_check:
                 usages: list = []
+                audit_id: int | None = None
 
                 def usage_sink(pid, u):
                     usages.append((pid, u))
@@ -346,6 +346,7 @@ class ImageReviewPlugin(Star):
                         risk_reason,
                         md5_hash,
                         image_data,
+                        is_error,
                     ) = await self._censor_flow.submit_image(
                         image_url,
                         group_id,
@@ -358,7 +359,6 @@ class ImageReviewPlugin(Star):
 
                     # 记录审核日志（无论结果如何，供 WebUI 统计与浏览，v1.5.0）
                     # 一并记录管理员身份，使审核日志与违规记录的管理员标注口径一致
-                    audit_id = None
                     # Resolve the provider that actually answered for audit source;
                     # fall back to the configured provider when no LLM usage was recorded.
                     audit_source = (
@@ -386,11 +386,7 @@ class ImageReviewPlugin(Star):
                     # Censor/configuration errors are logged and blacklisted by
                     # CensorFlow, but must not recall or mute users as if a real
                     # violation had been detected.
-                    is_censor_error = is_censor_error_reason(risk_reason)
-                    if (
-                        risk_level in (RiskLevel.Review, RiskLevel.Block)
-                        and not is_censor_error
-                    ):
+                    if risk_level in (RiskLevel.Review, RiskLevel.Block):
                         # 计算感知哈希（仅违规时，供 WebUI 展示十六进制；失败不阻断）
                         phash: str | None = None
                         dhash: str | None = None
@@ -410,6 +406,7 @@ class ImageReviewPlugin(Star):
                                 "image_data": image_data,
                                 "phash": phash,
                                 "dhash": dhash,
+                                "is_censor_error": is_error,
                             }
                         )
                 except CensorError as e:
@@ -423,14 +420,28 @@ class ImageReviewPlugin(Star):
                             "md5_hash": image_md5 or "unknown",
                             "image_url": image_url,
                             "risk_level": policy_level,
-                            "risk_reason": f"图片审核服务异常: {e} (censor error policy: {self._censor_flow.error_policy.value})",
+                            "risk_reason": f"图片审核服务异常: {e}",
                             "image_data": None,
                             "phash": None,
                             "dhash": None,
+                            "is_censor_error": True,
                         }
                     )
                 except Exception as e:
                     logger.error(f"处理图片异常: {e}")
+                    policy_level = self._censor_flow.error_policy.to_risk_level()
+                    pending_violations.append(
+                        {
+                            "md5_hash": image_md5 or "unknown",
+                            "image_url": image_url,
+                            "risk_level": policy_level,
+                            "risk_reason": f"图片审核异常: {e}",
+                            "image_data": None,
+                            "phash": None,
+                            "dhash": None,
+                            "is_censor_error": True,
+                        }
+                    )
 
                 # v1.6.0：成本记账（遍历本次审核中所有 LLM 调用）。无论该模型是否已配置
                 # 单价都记录用量，使「所有被调用过的模型」都出现在成本概览；未配置单价者
@@ -476,8 +487,14 @@ class ImageReviewPlugin(Star):
                     except Exception as e:
                         logger.debug(f"回写审核成本失败: {e}")
 
+        except CensorError as e:
+            logger.error(f"图片审核异常: {e}")
+        except Exception as e:
+            logger.error(f"消息处理异常: {e}")
+        finally:
             # v1.6.1：统一处理本事件内收集到的所有违规
-            # （处罚/记录逐张执行，通报只发一条，修复合并转发多图多次通报）
+            # （处罚/记录逐张执行，通报只发一条，修复合并转发多图多次通报）。
+            # 放在 finally 中，确保某个异常不会吞掉已收集的结果。
             if pending_violations:
                 await self._violation_handler.handle_violations_batch(
                     event,
@@ -487,11 +504,6 @@ class ImageReviewPlugin(Star):
                     message_id,
                     pending_violations,
                 )
-
-        except CensorError as e:
-            logger.error(f"图片审核异常: {e}")
-        except Exception as e:
-            logger.error(f"消息处理异常: {e}")
 
     def _extract_original_images(
         self, event: AstrMessageEvent

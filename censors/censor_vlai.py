@@ -17,7 +17,7 @@ from astrbot.core.exceptions import ProviderNotFoundError
 
 from ..database import RiskLevel
 from .censor_base import CensorBase, CensorError
-from .error_policy import resolve_error_policy
+from .error_policy import CENSOR_ERROR, resolve_error_policy
 
 
 class VLAICensor(CensorBase):
@@ -209,7 +209,7 @@ class VLAICensor(CensorBase):
         image_data: bytes | None = None,
         usage_sink: "Any | None" = None,
         umo: str | None = None,
-    ) -> tuple[RiskLevel, set[str]]:
+    ) -> tuple[RiskLevel, set[str], object | None]:
         """
         检测图片内容
 
@@ -220,7 +220,7 @@ class VLAICensor(CensorBase):
             umo: unified_msg_origin，用于解析当前会话默认 LLM 提供商
 
         Returns:
-            (风险等级, 风险描述集合)
+            (风险等级, 风险描述集合, 结构化审核异常标记或 None)
         """
         logger.debug(
             f"开始 VLAI 图片审核，输入类型: {'URL' if image.startswith('http') else 'base64' if image.startswith('base64://') else '未知'}"
@@ -333,9 +333,9 @@ class VLAICensor(CensorBase):
             logger.debug(f"解析结果: 风险等级={risk_level.name}, 原因={risk_reason}")
 
             if risk_level == RiskLevel.Pass:
-                return RiskLevel.Pass, set()
+                return RiskLevel.Pass, set(), None
             if risk_level == RiskLevel.Block:
-                return RiskLevel.Block, {risk_reason}
+                return RiskLevel.Block, {risk_reason}, None
 
             # Review and parse failures must never be silently downgraded to Pass.
             policy_level = self._error_policy.to_risk_level()
@@ -343,9 +343,7 @@ class VLAICensor(CensorBase):
                 f"VLAI censor returned {risk_level.name} ({risk_reason}); "
                 f"applying fail-closed policy: {policy_level.name}"
             )
-            return policy_level, {
-                f"{risk_reason} (censor error policy: {self._error_policy.value})"
-            }
+            return policy_level, {risk_reason}, CENSOR_ERROR
 
         except TimeoutError:
             logger.error("VLAI 图片审核超时")

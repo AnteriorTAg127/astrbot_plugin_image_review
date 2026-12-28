@@ -6,6 +6,11 @@ from enum import Enum
 
 from ..database import RiskLevel
 
+# Structured sentinel returned by censor implementations on service/parse failures.
+# It is an in-process object, never derived from model text, so prompt injection
+# cannot forge a censor error (or a real hit) by including marker strings.
+CENSOR_ERROR = object()
+
 
 class CensorErrorPolicy(str, Enum):
     """How to treat images whose censor result could not be parsed."""
@@ -39,15 +44,3 @@ def resolve_error_policy(config: dict) -> CensorErrorPolicy:
         return CensorErrorPolicy(str(raw))
     except ValueError:
         return CensorErrorPolicy.REVIEW
-
-
-def is_censor_error_reason(reason: str) -> bool:
-    """Whether a risk reason came from a censor/configuration error, not a real hit.
-
-    Args:
-        reason: Risk reason attached to a Review/Block result.
-
-    Returns:
-        True when the reason carries the fail-closed error-policy marker.
-    """
-    return "(censor error policy:" in reason

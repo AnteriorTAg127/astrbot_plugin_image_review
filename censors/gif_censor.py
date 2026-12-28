@@ -7,7 +7,6 @@
 """
 
 import asyncio
-import base64
 import io
 from typing import Any
 
@@ -18,7 +17,7 @@ from astrbot.core.exceptions import ProviderNotFoundError
 
 from ..database import RiskLevel
 from .censor_base import CensorBase, CensorError
-from .error_policy import resolve_error_policy
+from .error_policy import CENSOR_ERROR, resolve_error_policy
 
 
 class GIFCensor:
@@ -225,14 +224,10 @@ class GIFCensor:
         # 转换为 base64
         buffer = io.BytesIO()
         frame.save(buffer, format=img_format)
-        base64_data = base64.b64encode(buffer.getvalue()).decode("utf-8")
-        mime_type = f"data:image/{img_format.lower()};base64"
-
-        return base64_data, mime_type
 
     async def detect_animated_image(
         self, image_data: bytes, usage_sink=None, umo: str | None = None
-    ) -> tuple[RiskLevel, str]:
+    ) -> tuple[RiskLevel, str, object | None]:
         """
         检测动图内容（多帧采样检测）
 
@@ -262,8 +257,8 @@ class GIFCensor:
             )
 
             if not frames:
-                logger.warning("未能提取到任何帧，返回通过")
-                return RiskLevel.Pass, "帧提取失败"
+                logger.warning("未能提取到任何帧，按失败关闭策略处理")
+                raise CensorError("动图帧提取失败，未能提取到任何帧")
 
             logger.debug(f"成功提取 {len(frames)} 帧")
 
@@ -347,23 +342,25 @@ class GIFCensor:
                             logger.error(
                                 f"第 {i + 1} 帧备用提供商也调用失败: {backup_error}"
                             )
-                            # 主备都失败，标记为复审级别
+                            # 主备都失败，标记为审核服务异常（非真实违规）
                             all_violations.append(
                                 {
                                     "frame": i + 1,
-                                    "level": RiskLevel.Review,
+                                    "level": self._error_policy.to_risk_level(),
                                     "reason": f"检测失败: {backup_error}",
+                                    "is_censor_error": True,
                                 }
                             )
                             continue
                     else:
-                        # 没有配置备用提供商，标记为复审级别
+                        # 没有配置备用提供商，标记为审核服务异常（非真实违规）
                         logger.error(f"第 {i + 1} 帧检测失败: {primary_error}")
                         all_violations.append(
                             {
                                 "frame": i + 1,
-                                "level": RiskLevel.Review,
+                                "level": self._error_policy.to_risk_level(),
                                 "reason": f"检测失败: {primary_error}",
+                                "is_censor_error": True,
                             }
                         )
                         continue
@@ -388,28 +385,39 @@ class GIFCensor:
 
                 logger.debug(f"第 {i + 1} 帧检测结果: {content}")
 
-                risk_level, risk_reason = self._parse_frame_result(content)
+                risk_level, risk_reason, is_error = self._parse_frame_result(content)
 
                 if risk_level in (RiskLevel.Review, RiskLevel.Block):
                     all_violations.append(
-                        {"frame": i + 1, "level": risk_level, "reason": risk_reason}
+                        {
+                            "frame": i + 1,
+                            "level": risk_level,
+                            "reason": risk_reason,
+                            "is_censor_error": is_error,
+                        }
                     )
 
             except TimeoutError:
                 logger.error(f"第 {i + 1} 帧检测超时")
-                # 超时标记为复审级别
+                # 超时按失败关闭策略处理，不视为真实违规
                 all_violations.append(
-                    {"frame": i + 1, "level": RiskLevel.Review, "reason": "检测超时"}
+                    {
+                        "frame": i + 1,
+                        "level": self._error_policy.to_risk_level(),
+                        "reason": "检测超时",
+                        "is_censor_error": True,
+                    }
                 )
                 continue
             except Exception as e:
                 logger.error(f"第 {i + 1} 帧检测异常: {e}")
-                # 异常标记为复审级别
+                # 异常按失败关闭策略处理，不视为真实违规
                 all_violations.append(
                     {
                         "frame": i + 1,
-                        "level": RiskLevel.Review,
+                        "level": self._error_policy.to_risk_level(),
                         "reason": f"检测异常: {e}",
+                        "is_censor_error": True,
                     }
                 )
                 continue
@@ -556,7 +564,7 @@ class GIFCensor:
 
     def _parse_batch_result(
         self, content: str, total_frames: int
-    ) -> tuple[RiskLevel, str]:
+    ) -> tuple[RiskLevel, str, object | None]:
         """
         解析批量检测结果
 
@@ -565,7 +573,7 @@ class GIFCensor:
             total_frames: 总帧数
 
         Returns:
-            (风险等级, 风险原因)
+            (风险等级, 风险原因, 结构化审核异常标记或 None)
         """
         content = content.strip()
         all_violations = []
@@ -573,7 +581,7 @@ class GIFCensor:
         # 检查是否所有帧都正常（简写格式）
         if "所有帧正常" in content or "全部正常" in content:
             logger.info("批量检测：所有帧正常")
-            return RiskLevel.Pass, "动图检测通过"
+            return RiskLevel.Pass, "动图检测通过", None
 
         # 检查是否是单行统一结果格式（如 "结果: 正常 | 原因: 无"）
         if "结果:" in content and content.count("结果:") == 1:
@@ -587,13 +595,13 @@ class GIFCensor:
 
                 if "正常" in result_part:
                     logger.info("批量检测：所有帧正常（统一结果格式）")
-                    return RiskLevel.Pass, "动图检测通过"
+                    return RiskLevel.Pass, "动图检测通过", None
                 elif "违规" in result_part:
                     logger.warning(f"批量检测：检测到违规: {reason_part}")
-                    return RiskLevel.Block, f"动图违规: {reason_part}"
+                    return RiskLevel.Block, f"动图违规: {reason_part}", None
                 elif "review" in result_part or "复审" in result_part:
                     logger.warning(f"批量检测：检测到可疑: {reason_part}")
-                    return RiskLevel.Review, f"动图可疑: {reason_part}"
+                    return RiskLevel.Review, f"动图可疑: {reason_part}", None
             except Exception as e:
                 logger.debug(f"解析统一结果格式失败: {e}")
 
@@ -665,7 +673,7 @@ class GIFCensor:
             elif has_safe and not has_nsfw:
                 # 只有正常关键词，返回通过
                 logger.info("批量检测：通过关键词判断所有帧正常")
-                return RiskLevel.Pass, "动图检测通过"
+                return RiskLevel.Pass, "动图检测通过", None
             elif has_nsfw and has_safe:
                 # 同时包含，需要进一步判断
                 nsfw_pos = min(
@@ -685,7 +693,7 @@ class GIFCensor:
                     )
                 else:
                     logger.info("批量检测：通过关键词判断所有帧正常")
-                    return RiskLevel.Pass, "动图检测通过"
+                    return RiskLevel.Pass, "动图检测通过", None
             else:
                 # Unparseable batch output is a detection failure, not a Pass.
                 policy_level = self._error_policy.to_risk_level()
@@ -694,7 +702,8 @@ class GIFCensor:
                 )
                 return (
                     policy_level,
-                    f"批量检测结果解析失败 (censor error policy: {self._error_policy.value})",
+                    f"批量检测结果解析失败: {content[:100]}",
+                    CENSOR_ERROR,
                 )
 
         return self._aggregate_results(all_violations, total_frames)
@@ -714,11 +723,20 @@ class GIFCensor:
         """
         if not all_violations:
             logger.info("动图所有采样帧检测通过")
-            return RiskLevel.Pass, "动图检测通过"
+            return RiskLevel.Pass, "动图检测通过", None
 
         # 统计违规情况
-        block_count = sum(1 for v in all_violations if v["level"] == RiskLevel.Block)
-        review_count = sum(1 for v in all_violations if v["level"] == RiskLevel.Review)
+        block_count = sum(
+            1
+            for v in all_violations
+            if v["level"] == RiskLevel.Block and not v.get("is_censor_error")
+        )
+        review_count = sum(
+            1
+            for v in all_violations
+            if v["level"] == RiskLevel.Review and not v.get("is_censor_error")
+        )
+        error_entries = [v for v in all_violations if v.get("is_censor_error")]
 
         # 构建违规原因
         violation_reasons = [
@@ -728,6 +746,11 @@ class GIFCensor:
         if len(all_violations) > 3:
             reason_str += f" 等共{len(all_violations)}帧违规"
 
+        if error_entries:
+            # Any frame service/parse failure is a censor error, not a real hit.
+            policy_level = self._error_policy.to_risk_level()
+            return policy_level, f"动图检测异常: {reason_str}", CENSOR_ERROR
+
         if block_count > 0:
             logger.warning(
                 f"动图检测到违规帧，Block: {block_count}, Review: {review_count}"
@@ -735,15 +758,17 @@ class GIFCensor:
             return (
                 RiskLevel.Block,
                 f"动图违规({block_count}帧严重违规): {reason_str}",
+                None,
             )
         else:
             logger.warning(f"动图检测到可疑帧，Review: {review_count}")
             return (
                 RiskLevel.Review,
                 f"动图可疑({review_count}帧需复审): {reason_str}",
+                None,
             )
 
-    def _parse_frame_result(self, content: str) -> tuple[RiskLevel, str]:
+    def _parse_frame_result(self, content: str) -> tuple[RiskLevel, str, object | None]:
         """
         解析单帧检测结果
 
@@ -751,7 +776,7 @@ class GIFCensor:
             content: LLM 返回的原始内容
 
         Returns:
-            (风险等级, 风险原因)
+            (风险等级, 风险原因, 结构化审核异常标记或 None)
         """
         content = content.strip()
 
@@ -766,11 +791,11 @@ class GIFCensor:
                     reason_part = "未提供原因"
 
                 if "违规" in result_part:
-                    return RiskLevel.Block, reason_part
+                    return RiskLevel.Block, reason_part, None
                 elif "正常" in result_part:
-                    return RiskLevel.Pass, ""
+                    return RiskLevel.Pass, "", None
                 elif "review" in result_part or "复审" in result_part:
-                    return RiskLevel.Review, reason_part
+                    return RiskLevel.Review, reason_part, None
             except Exception as e:
                 logger.debug(f"解析结构化结果失败: {e}, 内容: {content}")
 
@@ -794,9 +819,9 @@ class GIFCensor:
         has_safe = any(kw in content_lower for kw in safe_keywords)
 
         if has_nsfw and not has_safe:
-            return RiskLevel.Block, content
+            return RiskLevel.Block, content, None
         elif has_safe and not has_nsfw:
-            return RiskLevel.Pass, ""
+            return RiskLevel.Pass, "", None
         elif has_nsfw and has_safe:
             nsfw_pos = min(
                 content_lower.find(kw) for kw in nsfw_keywords if kw in content_lower
@@ -806,9 +831,16 @@ class GIFCensor:
             )
 
             if nsfw_pos < safe_pos:
-                return RiskLevel.Block, content
+                return RiskLevel.Block, content, None
             else:
-                return RiskLevel.Pass, ""
+                return RiskLevel.Pass, "", None
         else:
-            logger.warning(f"无法解析帧检测结果，返回复审: {content}")
-            return RiskLevel.Review, f"无法解析: {content[:100]}"
+            policy_level = self._error_policy.to_risk_level()
+            logger.warning(
+                f"无法解析帧检测结果，应用失败关闭策略 {policy_level.name}: {content}"
+            )
+            return (
+                policy_level,
+                f"帧检测结果解析失败: {content[:100]}",
+                CENSOR_ERROR,
+            )
