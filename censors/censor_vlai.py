@@ -328,8 +328,8 @@ class VLAICensor(CensorBase):
 
             logger.debug(f"VLAI 审核原始结果: {content}")
 
-            # 解析结构化输出
-            risk_level, risk_reason = self._parse_censor_result(content)
+            # 解析结构化输出；明确区分真实 LLM 复审与解析/服务异常
+            risk_level, risk_reason, parse_error = self._parse_censor_result(content)
             logger.debug(f"解析结果: 风险等级={risk_level.name}, 原因={risk_reason}")
 
             if risk_level == RiskLevel.Pass:
@@ -337,13 +337,19 @@ class VLAICensor(CensorBase):
             if risk_level == RiskLevel.Block:
                 return RiskLevel.Block, {risk_reason}, None
 
-            # Review and parse failures must never be silently downgraded to Pass.
-            policy_level = self._error_policy.to_risk_level()
-            logger.warning(
-                f"VLAI censor returned {risk_level.name} ({risk_reason}); "
-                f"applying fail-closed policy: {policy_level.name}"
-            )
-            return policy_level, {risk_reason}, CENSOR_ERROR
+            if parse_error:
+                # Unparseable output is a censor error, not a real hit.
+                policy_level = self._error_policy.to_risk_level()
+                logger.warning(
+                    f"VLAI censor parse failed ({risk_reason}); "
+                    f"applying fail-closed policy: {policy_level.name}"
+                )
+                return policy_level, {risk_reason}, CENSOR_ERROR
+
+            # Explicit LLM "review" verdict: a genuine uncertain image, not a
+            # service/parse failure. Record it for human review without punishing
+            # the user; never auto-whitelist or auto-blacklist it.
+            return RiskLevel.Review, {risk_reason}, None
 
         except TimeoutError:
             logger.error("VLAI 图片审核超时")
@@ -384,7 +390,7 @@ class VLAICensor(CensorBase):
             )
         return provider_id
 
-    def _parse_censor_result(self, content: str) -> tuple[RiskLevel, str]:
+    def _parse_censor_result(self, content: str) -> tuple[RiskLevel, str, bool]:
         """
         解析审核结果
 
@@ -392,7 +398,7 @@ class VLAICensor(CensorBase):
             content: LLM 返回的原始内容
 
         Returns:
-            (风险等级, 风险原因)
+            (风险等级, 风险原因, 是否为解析失败)
         """
         content = content.strip()
 
@@ -410,11 +416,11 @@ class VLAICensor(CensorBase):
 
                 # 判断结果
                 if "违规" in result_part:
-                    return RiskLevel.Block, reason_part
+                    return RiskLevel.Block, reason_part, False
                 elif "正常" in result_part:
-                    return RiskLevel.Pass, ""
+                    return RiskLevel.Pass, "", False
                 elif "review" in result_part or "复审" in result_part:
-                    return RiskLevel.Review, reason_part
+                    return RiskLevel.Review, reason_part, False
             except Exception as e:
                 logger.debug(f"解析结构化结果失败: {e}, 内容: {content}")
 
@@ -441,9 +447,9 @@ class VLAICensor(CensorBase):
 
         # 逻辑判断
         if has_nsfw and not has_safe:
-            return RiskLevel.Block, content
+            return RiskLevel.Block, content, False
         elif has_safe and not has_nsfw:
-            return RiskLevel.Pass, ""
+            return RiskLevel.Pass, "", False
         elif has_nsfw and has_safe:
             # 同时包含两者，根据上下文判断
             # 如果"正常"在"违规"之前出现，可能表示"看起来正常但..."
@@ -455,10 +461,10 @@ class VLAICensor(CensorBase):
             )
 
             if nsfw_pos < safe_pos:
-                return RiskLevel.Block, content
+                return RiskLevel.Block, content, False
             else:
-                return RiskLevel.Pass, ""
+                return RiskLevel.Pass, "", False
         else:
             # 无法判断，保守起见返回 Review
             logger.warning(f"无法解析审核结果，返回复审: {content}")
-            return RiskLevel.Review, f"无法解析的结果: {content[:100]}"
+            return RiskLevel.Review, f"无法解析的结果: {content[:100]}", True

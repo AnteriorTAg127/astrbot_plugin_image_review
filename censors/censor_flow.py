@@ -14,7 +14,7 @@ from ..utils import ImageUtils
 from .censor_aliyun import AliyunCensor
 from .censor_base import CensorBase, CensorError
 from .censor_vlai import VLAICensor
-from .error_policy import CENSOR_ERROR, CensorErrorPolicy, resolve_error_policy
+from .error_policy import CENSOR_ERROR, resolve_error_policy
 from .gif_censor import GIFCensor
 
 
@@ -475,23 +475,11 @@ class CensorFlow:
 
             # 7. 根据审核结果更新自动黑白名单（如果未关闭）
             if is_censor_error:
-                # Censor/service errors are never auto-whitelisted; under the
-                # "review" policy they are blacklisted for human re-review.
-                if self._error_policy == CensorErrorPolicy.BLOCK:
-                    logger.debug(
-                        f"审核异常且策略为 block，跳过写入自动黑名单: {md5_hash}"
-                    )
-                elif not disable_auto_blacklist:
-                    logger.debug(
-                        f"审核异常，加入自动黑名单待复审: {md5_hash}, 风险等级: {risk_level.name}"
-                    )
-                    await self._db.add_to_blacklist(
-                        md5_hash,
-                        risk_level,
-                        risk_reason,
-                        base_expire_hours=expire_hours,
-                        max_expire_days=expire_days,
-                    )
+                # Censor/service errors are neither auto-whitelisted nor written
+                # to the auto-blacklist: a cached error entry would later be
+                # replayed as a real hit on the next upload of the same image.
+                # Audit rows still record the failure for WebUI inspection.
+                logger.debug(f"审核异常，跳过写入自动黑白名单: {md5_hash}")
             elif risk_level == RiskLevel.Pass:
                 if not disable_auto_whitelist:
                     logger.debug(f"图片审核通过，添加到自动白名单: {md5_hash}")
@@ -504,7 +492,10 @@ class CensorFlow:
                 else:
                     logger.debug("自动白名单已禁用，不添加到白名单")
 
-            elif risk_level in (RiskLevel.Review, RiskLevel.Block):
+            elif (
+                risk_level in (RiskLevel.Review, RiskLevel.Block)
+                and not is_censor_error
+            ):
                 if not disable_auto_blacklist:
                     logger.debug(
                         f"图片审核违规，添加到自动黑名单: {md5_hash}, 风险等级: {risk_level.name}"
@@ -521,7 +512,11 @@ class CensorFlow:
                     logger.debug("自动黑名单已禁用，不添加到黑名单")
 
             # 如果启用了相似图片匹配，保存哈希到数据库
-            if enable_similarity and downloaded_image_data is not None:
+            if (
+                enable_similarity
+                and downloaded_image_data is not None
+                and not is_censor_error
+            ):
                 try:
                     # 如果之前没有计算哈希，现在计算
                     if not phash and not dhash:

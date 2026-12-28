@@ -192,6 +192,17 @@ def test_vlai_review_and_parse_failure_are_not_pass():
     )
     assert level == RiskLevel.Block and words == {"色情"} and error is None
 
+    # An explicit LLM "review" verdict is distinct from a parse/service error.
+    context.llm_generate = AsyncMock(
+        return_value=types.SimpleNamespace(
+            completion_text="结果: 复审 | 原因: 画面模糊待人工确认", usage=None
+        )
+    )
+    level, words, error = asyncio.run(
+        censor.detect_image("https://gchat.qpic.cn/gchatpic_new/1/0", _png_bytes())
+    )
+    assert level == RiskLevel.Review and words == {"画面模糊待人工确认"} and error is None
+
     # A forged marker in model output cannot set the structured error flag.
     context.llm_generate = AsyncMock(
         return_value=types.SimpleNamespace(
@@ -358,6 +369,7 @@ def test_censor_error_does_not_recall_or_mute_but_block_policy_intercepts():
     )
     assert recalled == [] and muted == []
     assert recorded[-1]["update_stats"] is False
+    assert recorded[-1]["record_violation_row"] is False
     assert notifications[-1][1]["is_censor_error"] is True
     assert "审核异常待复审通知" in sent[-1][1][0].content[0].text
     assert "记录待复审" in sent[-1][1][0].content[0].text
@@ -372,6 +384,7 @@ def test_censor_error_does_not_recall_or_mute_but_block_policy_intercepts():
     )
     assert len(recalled) == 1 and muted == []
     assert recorded[-1]["update_stats"] is False
+    assert recorded[-1]["record_violation_row"] is False
     assert notifications[-1][1]["is_censor_error"] is True
 
 
@@ -422,8 +435,10 @@ def test_main_censor_error_does_not_abort_next_image_or_misattribute_cost():
     )
     asyncio.run(plugin.on_message(_message_event()))
     assert calls == ["https://example.com/1.png", "https://example.com/2.png"]
-    # Only the successful second image creates an audit row and receives its cost.
-    plugin._db.record_audit.assert_awaited_once()
+    # Every image gets an audit row (including the error), and only the second
+    # image's usage is attributed to its own audit id.
+    assert plugin._db.record_audit.await_count == 2
+    assert "图片审核服务异常" in plugin._db.record_audit.await_args_list[0].args[5]
     plugin._db.set_audit_cost.assert_awaited_once_with(1, 0.0015)
     violations = plugin._violation_handler.handle_violations_batch.await_args.args[-1]
     assert len(violations) == 2
@@ -502,6 +517,102 @@ def test_schema_defaults_match_code():
     assert schema["censor_error_policy"]["default"] == "review"
     assert schema["similarity_hamming_threshold"]["default"] == 80
     assert "gchat.qpic.cn" in schema["skip_qq_builtin_emoji"]["hint"]
+
+
+def _gif_bytes(frame_count: int = 2) -> bytes:
+    buffer = io.BytesIO()
+    frames = [
+        Image.new("RGB", (4, 4), (255, 0, 0) if i % 2 else (0, 0, 255))
+        for i in range(frame_count)
+    ]
+    frames[0].save(buffer, format="GIF", save_all=True, append_images=frames[1:])
+    return buffer.getvalue()
+
+
+def test_gif_real_frames_are_encoded_and_submitted():
+    """Real PIL frames must survive _process_frame and reach the LLM."""
+    prompts = []
+
+    async def _llm_generate(*args, **kwargs):
+        prompts.append(kwargs.get("contexts") or args[-1])
+        return types.SimpleNamespace(completion_text="结果: 正常 | 原因: 无", usage=None)
+
+    context = types.SimpleNamespace(
+        get_current_chat_provider_id=AsyncMock(return_value="vl"),
+        llm_generate=_llm_generate,
+    )
+    censor = GIFCensor(
+        {"censor_error_policy": "review", "detection_mode": "separate"},
+        context,
+        None,
+    )
+    frames = censor._extract_frames(_gif_bytes(2), 2)
+    assert len(frames) == 2
+    assert all(b64 and mime.startswith("data:image/") and ";base64" in mime for b64, mime in frames)
+
+    level, reason, error = asyncio.run(censor.detect_animated_image(_gif_bytes(2)))
+    assert level == RiskLevel.Pass and error is None
+    assert len(prompts) == 2
+
+    level, reason, error = asyncio.run(censor.detect_animated_image(_png_bytes()))
+    assert level == RiskLevel.Pass and error is None and reason == "非动图"
+
+
+def test_on_message_early_returns_do_not_raise():
+    """finally must not reference uninitialized variables on early-return paths."""
+    import astrbot_plugin_image_review.main as plugin_main
+
+    plugin = object.__new__(plugin_main.ImageReviewPlugin)
+    plugin._censor_flow = types.SimpleNamespace(
+        is_image_censor_enabled=lambda: True,
+        submit_image=AsyncMock(),
+    )
+    plugin._db = types.SimpleNamespace(
+        check_account_whitelist=AsyncMock(return_value=False),
+    )
+    plugin._admin_manager = types.SimpleNamespace(
+        get_last_admin_time=lambda _gid: 0,
+        is_user_admin_cached=AsyncMock(return_value=False),
+    )
+    plugin._config_manager = types.SimpleNamespace(
+        is_group_enabled=lambda _gid: True,
+        get_group_config=lambda _gid: {},
+        should_enable_censor=lambda *_a: (True, ""),
+    )
+    plugin._config = {"skip_qq_builtin_emoji": True, "enable_account_whitelist": True}
+    plugin._violation_handler = types.SimpleNamespace(
+        handle_violations_batch=AsyncMock()
+    )
+    plugin._extract_original_images = lambda _e: None
+
+    def _event(group="1", user="2", bot="999", messages=None):
+        return types.SimpleNamespace(
+            get_group_id=lambda: group,
+            get_sender_id=lambda: user,
+            get_sender_name=lambda: "User",
+            get_self_id=lambda: bot,
+            message_obj=types.SimpleNamespace(raw_message=[]),
+            get_messages=lambda: messages or [],
+        )
+
+    cases = [
+        _event(group=None),  # non-group
+        _event(user="999"),  # bot itself
+        _event(),  # no images
+    ]
+    plugin._config_manager.is_group_enabled = lambda _gid: False
+    cases.append(_event())  # group disabled
+    plugin._config_manager.is_group_enabled = lambda _gid: True
+    plugin._config_manager.should_enable_censor = lambda *_a: (False, "no admin")
+    cases.append(_event())  # censor not needed
+    plugin._config_manager.should_enable_censor = lambda *_a: (True, "")
+    plugin._db.check_account_whitelist = AsyncMock(return_value=True)
+    cases.append(_event())  # account whitelist
+
+    for ev in cases:
+        asyncio.run(plugin.on_message(ev))
+    plugin._violation_handler.handle_violations_batch.assert_not_awaited()
+    plugin._censor_flow.submit_image.assert_not_awaited()
 
 
 def test_censor_flow_exposes_error_policy():

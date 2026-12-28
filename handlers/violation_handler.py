@@ -253,6 +253,7 @@ class ViolationHandler:
                 phash=phash,
                 dhash=dhash,
                 update_stats=not is_censor_error,
+                record_violation_row=not is_censor_error,
             )
 
             # 违规次数+1（因为刚记录的违规）

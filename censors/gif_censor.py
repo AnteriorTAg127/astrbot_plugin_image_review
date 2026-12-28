@@ -7,6 +7,7 @@
 """
 
 import asyncio
+import base64
 import io
 from typing import Any
 
@@ -224,6 +225,9 @@ class GIFCensor:
         # 转换为 base64
         buffer = io.BytesIO()
         frame.save(buffer, format=img_format)
+        base64_data = base64.b64encode(buffer.getvalue()).decode("utf-8")
+        mime_type = f"data:image/{img_format.lower()};base64"
+        return base64_data, mime_type
 
     async def detect_animated_image(
         self, image_data: bytes, usage_sink=None, umo: str | None = None
@@ -237,7 +241,7 @@ class GIFCensor:
             umo: unified_msg_origin，用于解析当前会话默认 LLM 提供商
 
         Returns:
-            (风险等级, 风险原因)
+            (风险等级, 风险原因, 结构化审核异常标记或 None)
         """
         try:
             # 提取帧
@@ -245,7 +249,7 @@ class GIFCensor:
 
             if not is_animated:
                 logger.debug("图片不是动图，使用普通检测方式")
-                return RiskLevel.Pass, "非动图"
+                return RiskLevel.Pass, "非动图", None
 
             logger.info(
                 f"检测到动图，总帧数: {frame_count}，检测模式: {self._detection_mode}"

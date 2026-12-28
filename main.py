@@ -164,6 +164,8 @@ class ImageReviewPlugin(Star):
         """
         监听所有消息事件
         """
+        # Initialize before any early return: the finally block below always runs.
+        pending_violations: list[dict] = []
         try:
             # 获取消息信息
             group_id = str(event.get_group_id()) if event.get_group_id() else None
@@ -318,8 +320,6 @@ class ImageReviewPlugin(Star):
 
             # v1.6.1：同一消息事件内的违规先收集，循环结束后统一批量通报，
             # 修复合并转发消息内多张违规图片被逐张通报（管理群刷屏）的问题
-            pending_violations: list[dict] = []
-
             # v1.6.1：管理员身份查询一次即可（同一事件内同群同用户结果不变），
             # 供循环内审核日志标注使用，避免每张图片一次网络查询
             try:
@@ -415,6 +415,20 @@ class ImageReviewPlugin(Star):
                     logger.warning(
                         f"Image censor failed, applying fail-closed policy: {policy_level.name}"
                     )
+                    try:
+                        await self._db.record_audit(
+                            group_id,
+                            user_id,
+                            user_name,
+                            image_md5,
+                            policy_level,
+                            f"图片审核服务异常: {e}",
+                            source=self._config.get("image_censor_provider", "VLAI"),
+                            scene=scene_map.get(image_url, "image"),
+                            is_admin=audit_is_admin,
+                        )
+                    except Exception as db_err:
+                        logger.error(f"记录审核异常日志失败: {db_err}")
                     pending_violations.append(
                         {
                             "md5_hash": image_md5 or "unknown",
@@ -430,6 +444,20 @@ class ImageReviewPlugin(Star):
                 except Exception as e:
                     logger.error(f"处理图片异常: {e}")
                     policy_level = self._censor_flow.error_policy.to_risk_level()
+                    try:
+                        await self._db.record_audit(
+                            group_id,
+                            user_id,
+                            user_name,
+                            image_md5,
+                            policy_level,
+                            f"图片审核异常: {e}",
+                            source=self._config.get("image_censor_provider", "VLAI"),
+                            scene=scene_map.get(image_url, "image"),
+                            is_admin=audit_is_admin,
+                        )
+                    except Exception as db_err:
+                        logger.error(f"记录审核异常日志失败: {db_err}")
                     pending_violations.append(
                         {
                             "md5_hash": image_md5 or "unknown",
