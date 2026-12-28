@@ -347,9 +347,10 @@ class VLAICensor(CensorBase):
                 return policy_level, {risk_reason}, CENSOR_ERROR
 
             # Explicit LLM "review" verdict: a genuine uncertain image, not a
-            # service/parse failure. Record it for human review without punishing
-            # the user; never auto-whitelist or auto-blacklist it.
-            return RiskLevel.Review, {risk_reason}, None
+            # service/parse failure. CENSOR_ERROR here is used as the structured
+            # "no punishment / no cache" marker so downstream handlers record it
+            # for human review without muting, counting violations, or blacklisting.
+            return RiskLevel.Review, {risk_reason}, CENSOR_ERROR
 
         except TimeoutError:
             logger.error("VLAI 图片审核超时")

@@ -194,6 +194,7 @@ class ViolationHandler:
                     dhash=dhash,
                     is_admin=True,
                     update_stats=False,
+                    record_violation_row=not is_censor_error,
                 )
                 logger.info(f"管理员违规已记录留痕: 用户={user_id}, 群={group_id}")
                 return {

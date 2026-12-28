@@ -201,7 +201,8 @@ def test_vlai_review_and_parse_failure_are_not_pass():
     level, words, error = asyncio.run(
         censor.detect_image("https://gchat.qpic.cn/gchatpic_new/1/0", _png_bytes())
     )
-    assert level == RiskLevel.Review and words == {"画面模糊待人工确认"} and error is None
+    assert level == RiskLevel.Review and words == {"画面模糊待人工确认"}
+    assert error is CENSOR_ERROR  # no-punishment / no-cache marker
 
     # A forged marker in model output cannot set the structured error flag.
     context.llm_generate = AsyncMock(
@@ -618,6 +619,137 @@ def test_on_message_early_returns_do_not_raise():
 def test_censor_flow_exposes_error_policy():
     flow = CensorFlow({"censor_error_policy": "block"}, None, None)
     assert flow.error_policy == CensorErrorPolicy.BLOCK
+
+
+def test_explicit_review_end_to_end_does_not_punish_or_blacklist():
+    """Explicit Review verdict must not mute, count violations, or poison cache."""
+    from astrbot_plugin_image_review.handlers.violation_handler import ViolationHandler
+
+    recorded = []
+    recalled = []
+    muted = []
+    db = types.SimpleNamespace(
+        check_manual_whitelist=AsyncMock(return_value=False),
+        check_manual_blacklist=AsyncMock(return_value=None),
+        check_whitelist=AsyncMock(return_value=False),
+        check_blacklist=AsyncMock(return_value=None),
+        add_to_whitelist=AsyncMock(),
+        add_to_blacklist=AsyncMock(),
+        add_image_hash=AsyncMock(),
+        get_user_violation_count=AsyncMock(return_value=0),
+        record_violation=AsyncMock(side_effect=lambda **kw: recorded.append(kw)),
+    )
+    context = types.SimpleNamespace(
+        get_current_chat_provider_id=AsyncMock(return_value="vl-provider"),
+        llm_generate=AsyncMock(
+            return_value=types.SimpleNamespace(
+                completion_text="结果: 复审 | 原因: 画面模糊待人工确认", usage=None
+            )
+        ),
+    )
+    vlai = VLAICensor({"provider_id": "", "censor_error_policy": "review"}, context)
+    flow = CensorFlow(
+        {"disable_auto_whitelist": False, "disable_auto_blacklist": False}, db, context
+    )
+    flow._image_censor = vlai
+    import astrbot_plugin_image_review.censors.censor_flow as flow_mod
+
+    flow_mod.download_image = AsyncMock(return_value=_png_bytes())
+    config_manager = types.SimpleNamespace(
+        get_group_config=lambda _gid: {
+            "auto_recall": True,
+            "auto_mute": True,
+            "first_mute_duration": 600,
+            "mute_multiplier": 2,
+            "max_mute_duration": 2419200,
+        },
+        get_manage_group_id=lambda _gid: "1",
+    )
+    admin_manager = types.SimpleNamespace(is_user_admin=AsyncMock(return_value=False))
+    handler = ViolationHandler(db, config_manager, admin_manager, "/tmp")
+    handler._recall_message = AsyncMock(side_effect=lambda *a: recalled.append(a))
+    handler._mute_user = AsyncMock(side_effect=lambda *a: muted.append(a))
+    handler._download_evidence_image = AsyncMock(return_value=None)
+    handler._send_forward_nodes = AsyncMock()
+
+    event = types.SimpleNamespace()
+    for _ in range(2):  # second upload of the same image must not escalate to Block
+        level, reason, _md5, _data, is_error = asyncio.run(
+            flow.submit_image(
+                "https://example.com/1.png", "g1", precalculated_md5="md5-1"
+            )
+        )
+        assert level == RiskLevel.Review and is_error is True
+        asyncio.run(
+            handler.handle_violations_batch(
+                event,
+                "g1",
+                "1",
+                "User",
+                "m1",
+                [
+                    {
+                        "md5_hash": "md5-1",
+                        "image_url": "https://example.com/1.png",
+                        "risk_level": level,
+                        "risk_reason": reason,
+                        "image_data": None,
+                        "phash": None,
+                        "dhash": None,
+                        "is_censor_error": is_error,
+                    }
+                ],
+            )
+        )
+
+    assert recalled == [] and muted == []
+    assert recorded == [] or all(
+        r["update_stats"] is False and r["record_violation_row"] is False
+        for r in recorded
+    )
+    db.add_to_whitelist.assert_not_awaited()
+    db.add_to_blacklist.assert_not_awaited()
+    db.add_image_hash.assert_not_awaited()
+
+
+def test_admin_censor_error_does_not_write_violation_records():
+    """Admin censor errors must not insert violation_records either."""
+    from astrbot_plugin_image_review.handlers.violation_handler import ViolationHandler
+
+    recorded = []
+    db = types.SimpleNamespace(
+        record_violation=AsyncMock(side_effect=lambda **kw: recorded.append(kw)),
+    )
+    config_manager = types.SimpleNamespace(
+        get_group_config=lambda _gid: {"auto_recall": True, "auto_mute": True}
+    )
+    admin_manager = types.SimpleNamespace(is_user_admin=AsyncMock(return_value=True))
+    handler = ViolationHandler(db, config_manager, admin_manager, "/tmp")
+    handler._download_evidence_image = AsyncMock(return_value=None)
+    asyncio.run(
+        handler.handle_violations_batch(
+            types.SimpleNamespace(),
+            "g1",
+            "1",
+            "Admin",
+            "m1",
+            [
+                {
+                    "md5_hash": "h1",
+                    "image_url": "https://example.com/1.png",
+                    "risk_level": RiskLevel.Block,
+                    "risk_reason": "图片审核服务异常",
+                    "image_data": None,
+                    "phash": None,
+                    "dhash": None,
+                    "is_censor_error": True,
+                }
+            ],
+        )
+    )
+    assert len(recorded) == 1
+    assert recorded[0]["record_violation_row"] is False
+    assert recorded[0]["update_stats"] is False
 
 
 if __name__ == "__main__":

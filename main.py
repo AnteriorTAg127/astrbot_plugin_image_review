@@ -423,7 +423,12 @@ class ImageReviewPlugin(Star):
                             image_md5,
                             policy_level,
                             f"图片审核服务异常: {e}",
-                            source=self._config.get("image_censor_provider", "VLAI"),
+                            source=(
+                                usages[-1][0]
+                                or self._config.get("image_censor_provider", "VLAI")
+                                if usages
+                                else self._config.get("image_censor_provider", "VLAI")
+                            ),
                             scene=scene_map.get(image_url, "image"),
                             is_admin=audit_is_admin,
                         )
@@ -452,7 +457,12 @@ class ImageReviewPlugin(Star):
                             image_md5,
                             policy_level,
                             f"图片审核异常: {e}",
-                            source=self._config.get("image_censor_provider", "VLAI"),
+                            source=(
+                                usages[-1][0]
+                                or self._config.get("image_censor_provider", "VLAI")
+                                if usages
+                                else self._config.get("image_censor_provider", "VLAI")
+                            ),
                             scene=scene_map.get(image_url, "image"),
                             is_admin=audit_is_admin,
                         )
